@@ -323,13 +323,13 @@ importers:
         version: link:../../packages/custom/tool-replay
       '@hono/node-server':
         specifier: ^2.1.13
-        version: 2.1.13(hono@4.13.27)
+        version: 2.1.13(hono@5.0.4)
       '@langchain/core':
         specifier: ^1.5.6
         version: 1.5.6(@opentelemetry/api@1.10.0)(openai@7.14.0(undici@8.12.3)(ws@8.23.4)(zod@4.6.7))(ws@8.23.4)
       hono:
-        specifier: ^4.13.27
-        version: 4.13.27
+        specifier: ^5.0.1
+        version: 5.0.4
     devDependencies:
       '@agentprism/session':
         specifier: workspace:*
@@ -730,8 +730,8 @@ importers:
         specifier: workspace:*
         version: link:../../harness/harness
       '@anthropic-ai/claude-agent-sdk':
-        specifier: 0.3.352
-        version: 0.3.352(@anthropic-ai/sdk@1.8.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.3(@cfworker/json-schema@4.1.1)(supports-color@7.2.0)(zod@4.6.7))(zod@4.6.7)
+        specifier: 0.3.355
+        version: 0.3.355(@anthropic-ai/sdk@1.8.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.3(@cfworker/json-schema@4.1.1)(supports-color@7.2.0)(zod@4.6.7))(zod@4.6.7)
       '@modelcontextprotocol/sdk':
         specifier: ^1.32.3
         version: 1.32.3(@cfworker/json-schema@4.1.1)(supports-color@7.2.0)(zod@4.6.7)
@@ -913,8 +913,8 @@ importers:
         specifier: workspace:*
         version: link:../../harness/harness
       '@openai/agents':
-        specifier: 0.24.0
-        version: 0.24.0(supports-color@7.2.0)(undici@8.12.3)(ws@8.23.4)(zod@4.6.7)
+        specifier: 0.25.0
+        version: 0.25.0(supports-color@7.2.0)(undici@8.12.3)(ws@8.23.4)(zod@4.6.7)
       zod:
         specifier: ^4.6.7
         version: 4.6.7
@@ -1366,8 +1366,8 @@ importers:
         specifier: workspace:*
         version: link:../../contracts/contracts
       hono:
-        specifier: ^4.13.27
-        version: 4.13.27
+        specifier: ^5.0.1
+        version: 5.0.4
     devDependencies:
       '@types/node':
         specifier: ^24
@@ -1535,8 +1535,8 @@ packages:
     resolution: {integrity: sha512-U4+70Pc5ZS9osnCBCE5Jha/ciHM+Yp+CNMNC/7HvYbNRk1Ldd+f7qO65W5qfhu/TCv+/ozljlXXe9Nj8419DMA==}
     engines: {node: '>=10'}
 
-  '@anthropic-ai/claude-agent-sdk@0.3.352':
-    resolution: {integrity: sha512-d6P/2pzTa4/RVYmyrPeWpa7fkroI2liXaSu48NxJlRDfC4NcCaU5rutWjGGYVRVSrwHkUukEsTehLwxA4pGF9A==}
+  '@anthropic-ai/claude-agent-sdk@0.3.355':
+    resolution: {integrity: sha512-17eq37sz6AMnrKjmIcFA840LZX6lUFTYk2NGNtoKPH9zwTeKXs7GkROWNV7lpC8ipIfGERQ/ZhNA8YwKsyfyxQ==}
     engines: {node: '>=18.14.0'}
     peerDependencies:
       '@anthropic-ai/sdk': '>=0.93.0'
@@ -2115,26 +2115,26 @@ packages:
     resolution: {integrity: sha512-nn5ozdjYQpUCZlWGuxcJY/KpxkWQs4DcbMCmKojjyrYDEAGy4Ce19NN4v5MduafTwJlbKc99UA8YhSVqq9yPZA==}
     engines: {node: '>=12.4.0'}
 
-  '@openai/agents-core@0.24.0':
-    resolution: {integrity: sha512-43bAmIGy87Cz4Pi65X6ticb7RsgC8aFxSlSwiK17XRLDZGaCT6GohNLWcsCDgrORLPTwJwsCQjr4t93oYCEifw==}
+  '@openai/agents-core@0.25.0':
+    resolution: {integrity: sha512-GnaG8qjG1XWdAym420BTn+t30h0lzpVTS/IT8LQkkadIB/53uQIqbK0g++atRdDjiynoRtrmVFw2K1TCJWBSYQ==}
     peerDependencies:
       zod: ^4.0.0
     peerDependenciesMeta:
       zod:
         optional: true
 
-  '@openai/agents-openai@0.24.0':
-    resolution: {integrity: sha512-aLNxIloltwgmNrVVsEhx/jX+IErFiLtlNuKbWFzj+XuCOjqxJc1o6XzMIIZ+EncoQWQxquxb6z1tPZho9jEMzQ==}
+  '@openai/agents-openai@0.25.0':
+    resolution: {integrity: sha512-DmVHEyEVeB4agG3XfaixTWwnNOtttWSF9XLmAFWZihgNoFewBrACgiIpwMyXT4yWEJIERQwBLw+JFzG3NMV0fg==}
     peerDependencies:
       zod: ^4.0.0
 
-  '@openai/agents-realtime@0.24.0':
-    resolution: {integrity: sha512-egcD/UQ2rN0G3WzXV5vPfRPcDL232xG/oUNGZXuFZLA+pIeuNccB0CnOfDecXBw0ADWEytJjRMo1HNsZxY8M8w==}
+  '@openai/agents-realtime@0.25.0':
+    resolution: {integrity: sha512-Pbt3/nrfQv2RUOyBaihzPZTlkwEaCyAY07KosEbXzfGMFFNUO4vX+CwcPNhwEhYlWTCBStRslEqrg/lQCOzxrg==}
     peerDependencies:
       zod: ^4.0.0
 
-  '@openai/agents@0.24.0':
-    resolution: {integrity: sha512-BYnK8esRb1mbl+E+Tfxjhgs+Anj1Y23fIXxVB/P2Cc/jbEstduo2D5riCrKCZQgKSHLHXEOVvqj8QKz6nK6FlA==}
+  '@openai/agents@0.25.0':
+    resolution: {integrity: sha512-oyqif6T7CNG6FnUZPk7arm/eUk0ZO/tbwHEa8o3Le00lHctmjbHl16frda4hn72Zhe66DAufb9TF/3J44o4vuQ==}
     peerDependencies:
       zod: ^4.0.0
 
@@ -3404,6 +3404,10 @@ packages:
     resolution: {integrity: sha512-5C6wX4P3eIpQpE7bLNu5ED904q9OrKPP4DkXBlu/PAW20332ttTi/bbZF9j5PC60g7jkSxe6BOzkB6XLciq2mQ==}
     engines: {node: '>=16.9.0'}
 
+  hono@5.0.4:
+    resolution: {integrity: sha512-W/f29eDpgufXaNC7fciTRv5kWzK8clsJ5a6iK2qqqFA/z+t+Px7XkzV57TTwwOPLZEi2eCzYBEePyJ/vHQQ4nQ==}
+    engines: {node: '>=22.12.0'}
+
   html-encoding-sniffer@7.0.0:
     resolution: {integrity: sha512-UikN5yr7xsCDAq87Or5or0PAlD3HJJOKVzM05az588WnpDJ4Ux7a2A53Qi6gofGg2/EtvF/H4hCi/TXfCW4Y6w==}
     engines: {node: ^22.13.0 || >=24.0.0}
@@ -4287,6 +4291,33 @@ packages:
       zod:
         optional: true
 
+  openai@7.80.0:
+    resolution: {integrity: sha512-rC8hHxlGzmoMkXXA9W+2yGTvUev4tc4BxdFJA5y7Lv0PSP3r/4Smdok/acY2qD9W4kGMjteNaQzBIDHxLBkuUg==}
+    engines: {node: '>=22.0.0'}
+    peerDependencies:
+      '@aws-sdk/credential-provider-node': '>=3.972.0 <4'
+      '@smithy/hash-node': '>=4.3.0 <5'
+      '@smithy/signature-v4': '>=5.4.0 <6'
+      google-auth-library: '>=9.15.1 <12'
+      undici: '>=5 <9'
+      ws: ^8.21.0
+      zod: ^3.25 || ^4.0
+    peerDependenciesMeta:
+      '@aws-sdk/credential-provider-node':
+        optional: true
+      '@smithy/hash-node':
+        optional: true
+      '@smithy/signature-v4':
+        optional: true
+      google-auth-library:
+        optional: true
+      undici:
+        optional: true
+      ws:
+        optional: true
+      zod:
+        optional: true
+
   optionator@0.9.4:
     resolution: {integrity: sha512-6IpQ7mKUxRcZNLIObR0hz7lxsapSSIYNZJwXPGeF0mTVqGKFIXj1DQcMoT22S3ROcLyY/rz0PWaWZ9ayWmad9g==}
     engines: {node: '>= 0.8.0'}
@@ -4692,8 +4723,8 @@ packages:
     resolution: {integrity: sha512-uxc/zpqFg6x7C8vOE7lh6Lbda8eEL9zmVm/PLeTPBRhh1xCgdWaQ+J1CUieGpIfm2HdtsUpRv+HshiasBMcc6A==}
     engines: {node: '>=6'}
 
-  tar@8.1.0:
-    resolution: {integrity: sha512-0QsCa04wk0hddEWM4hSNMtgewhgvFTW+KzMKJzsSIGO2/snEWyaD9s72p9Is8SXHvbd6sxjInzzT39/yxOWTTw==}
+  tar@8.1.1:
+    resolution: {integrity: sha512-PKbN6g5KthXDjceiEVoYuwBoa0rZmZL6McGUgGwypU/kS8YEiZdY4ySgvx1y0g/zS4JP9OR5vQMFnfKnf0FyiA==}
     engines: {node: '>=22'}
 
   tinybench@2.9.0:
@@ -5049,7 +5080,7 @@ snapshots:
 
   '@alloc/quick-lru@5.3.0': {}
 
-  '@anthropic-ai/claude-agent-sdk@0.3.352(@anthropic-ai/sdk@1.8.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.3(@cfworker/json-schema@4.1.1)(supports-color@7.2.0)(zod@4.6.7))(zod@4.6.7)':
+  '@anthropic-ai/claude-agent-sdk@0.3.355(@anthropic-ai/sdk@1.8.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.3(@cfworker/json-schema@4.1.1)(supports-color@7.2.0)(zod@4.6.7))(zod@4.6.7)':
     dependencies:
       '@anthropic-ai/sdk': 1.8.0(zod@4.6.7)
       '@modelcontextprotocol/sdk': 1.32.3(@cfworker/json-schema@4.1.1)(supports-color@7.2.0)(zod@4.6.7)
@@ -5249,6 +5280,10 @@ snapshots:
   '@hono/node-server@2.1.13(hono@4.13.27)':
     dependencies:
       hono: 4.13.27
+
+  '@hono/node-server@2.1.13(hono@5.0.4)':
+    dependencies:
+      hono: 5.0.4
 
   '@humanfs/core@0.19.2':
     dependencies:
@@ -5600,12 +5635,12 @@ snapshots:
 
   '@nolyfill/is-core-module@1.0.39': {}
 
-  '@openai/agents-core@0.24.0(supports-color@7.2.0)(undici@8.12.3)(ws@8.23.4)(zod@4.6.7)':
+  '@openai/agents-core@0.25.0(supports-color@7.2.0)(undici@8.12.3)(ws@8.23.4)(zod@4.6.7)':
     dependencies:
       '@standard-schema/spec': 1.1.0
       debug: 4.4.3(supports-color@7.2.0)
-      openai: 7.77.0(undici@8.12.3)(ws@8.23.4)(zod@4.6.7)
-      tar: 8.1.0
+      openai: 7.80.0(undici@8.12.3)(ws@8.23.4)(zod@4.6.7)
+      tar: 8.1.1
     optionalDependencies:
       '@modelcontextprotocol/client': 2.3.1
       zod: 4.6.7
@@ -5618,10 +5653,10 @@ snapshots:
       - undici
       - ws
 
-  '@openai/agents-openai@0.24.0(supports-color@7.2.0)(undici@8.12.3)(ws@8.23.4)(zod@4.6.7)':
+  '@openai/agents-openai@0.25.0(supports-color@7.2.0)(undici@8.12.3)(ws@8.23.4)(zod@4.6.7)':
     dependencies:
-      '@openai/agents-core': 0.24.0(supports-color@7.2.0)(undici@8.12.3)(ws@8.23.4)(zod@4.6.7)
-      openai: 7.77.0(undici@8.12.3)(ws@8.23.4)(zod@4.6.7)
+      '@openai/agents-core': 0.25.0(supports-color@7.2.0)(undici@8.12.3)(ws@8.23.4)(zod@4.6.7)
+      openai: 7.80.0(undici@8.12.3)(ws@8.23.4)(zod@4.6.7)
       zod: 4.6.7
     transitivePeerDependencies:
       - '@aws-sdk/credential-provider-node'
@@ -5632,11 +5667,11 @@ snapshots:
       - undici
       - ws
 
-  '@openai/agents-realtime@0.24.0(supports-color@7.2.0)(undici@8.12.3)(zod@4.6.7)':
+  '@openai/agents-realtime@0.25.0(supports-color@7.2.0)(undici@8.12.3)(zod@4.6.7)':
     dependencies:
-      '@openai/agents-core': 0.24.0(supports-color@7.2.0)(undici@8.12.3)(ws@8.23.4)(zod@4.6.7)
+      '@openai/agents-core': 0.25.0(supports-color@7.2.0)(undici@8.12.3)(ws@8.23.4)(zod@4.6.7)
       '@types/ws': 8.18.2
-      openai: 7.77.0(undici@8.12.3)(ws@8.23.4)(zod@4.6.7)
+      openai: 7.80.0(undici@8.12.3)(ws@8.23.4)(zod@4.6.7)
       ws: 8.23.4
       zod: 4.6.7
     transitivePeerDependencies:
@@ -5649,12 +5684,12 @@ snapshots:
       - undici
       - utf-8-validate
 
-  '@openai/agents@0.24.0(supports-color@7.2.0)(undici@8.12.3)(ws@8.23.4)(zod@4.6.7)':
+  '@openai/agents@0.25.0(supports-color@7.2.0)(undici@8.12.3)(ws@8.23.4)(zod@4.6.7)':
     dependencies:
-      '@openai/agents-core': 0.24.0(supports-color@7.2.0)(undici@8.12.3)(ws@8.23.4)(zod@4.6.7)
-      '@openai/agents-openai': 0.24.0(supports-color@7.2.0)(undici@8.12.3)(ws@8.23.4)(zod@4.6.7)
-      '@openai/agents-realtime': 0.24.0(supports-color@7.2.0)(undici@8.12.3)(zod@4.6.7)
-      openai: 7.77.0(undici@8.12.3)(ws@8.23.4)(zod@4.6.7)
+      '@openai/agents-core': 0.25.0(supports-color@7.2.0)(undici@8.12.3)(ws@8.23.4)(zod@4.6.7)
+      '@openai/agents-openai': 0.25.0(supports-color@7.2.0)(undici@8.12.3)(ws@8.23.4)(zod@4.6.7)
+      '@openai/agents-realtime': 0.25.0(supports-color@7.2.0)(undici@8.12.3)(zod@4.6.7)
+      openai: 7.80.0(undici@8.12.3)(ws@8.23.4)(zod@4.6.7)
       zod: 4.6.7
     transitivePeerDependencies:
       - '@aws-sdk/credential-provider-node'
@@ -7058,6 +7093,8 @@ snapshots:
 
   hono@4.13.27: {}
 
+  hono@5.0.4: {}
+
   html-encoding-sniffer@7.0.0:
     dependencies:
       '@exodus/bytes': 1.16.0
@@ -7962,6 +7999,12 @@ snapshots:
       ws: 8.23.4
       zod: 4.6.7
 
+  openai@7.80.0(undici@8.12.3)(ws@8.23.4)(zod@4.6.7):
+    optionalDependencies:
+      undici: 8.12.3
+      ws: 8.23.4
+      zod: 4.6.7
+
   optionator@0.9.4:
     dependencies:
       deep-is: 0.1.4
@@ -8504,7 +8547,7 @@ snapshots:
 
   tapable@2.3.3: {}
 
-  tar@8.1.0: {}
+  tar@8.1.1: {}
 
   tinybench@2.9.0: {}
 

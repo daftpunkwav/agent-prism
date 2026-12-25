@@ -22,7 +22,7 @@
     "@agentprism/builder-service": "workspace:*",
     "@agentprism/config": "workspace:*",
     "@agentprism/contracts": "workspace:*",
-    "hono": "^4.13.27"
+    "hono": "^5.0.1"
   },
   "devDependencies": {
     "@types/node": "^24"
