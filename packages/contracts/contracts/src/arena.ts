@@ -43,6 +43,9 @@ export const QUESTION_MAX_CHARS = 4_000;
 /** Minimum number of selected options per comparison (one shared source for route validation and the meta contract). Single-column runs are allowed for debugging; the UI may also sit at zero selections (empty state, run disabled). */
 export const ARENA_MIN_SELECT = 1;
 
+/** Maximum number of named candidate pipelines in one run (one shared source for the run schema and the selection schema). */
+export const MAX_RUN_CANDIDATES = 8;
+
 /** Truncation limit for tool output in observation events (one shared source for the native driver and astream event translation). */
 export const OBSERVATION_MAX_CHARS = 8_000;
 
@@ -121,6 +124,20 @@ export const PipelineConfigSchema = z.object({
     .default({}),
 });
 export type PipelineConfig = z.infer<typeof PipelineConfigSchema>;
+
+/**
+ * One named candidate pipeline: a complete configuration snapshot plus display
+ * metadata. Candidate ids are the aggregation key (event pipeline label and
+ * report column key), so they use a path/quote-safe identifier grammar and must
+ * be unique within a run.
+ */
+export const ArenaCandidateSchema = z.object({
+  id: z.string().min(1).max(64).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/),
+  name: z.string().max(120).default(""),
+  description: z.string().max(1000).default(""),
+  config: PipelineConfigSchema,
+});
+export type ArenaCandidate = z.infer<typeof ArenaCandidateSchema>;
 
 /**
  * Baseline overrides on the wire: option tokens (strings), matching
@@ -364,9 +381,35 @@ export const ArenaRunRequestSchema = z
      * unknown tags fall back to English, so free-form input is safe.
      */
     language: z.string().max(16).optional(),
+    /**
+     * Named candidate pipelines for a whole-agent comparison. When present the
+     * per-axis routing fields (dimension / selections / baseline / temperature)
+     * are ignored and each candidate runs with its full config, labelled by its
+     * id. Absent or empty keeps the single-dimension routing path unchanged.
+     */
+    candidates: z.array(ArenaCandidateSchema).max(MAX_RUN_CANDIDATES).optional(),
+    /**
+     * Whether the run publishes the LLM comparison narrative. Defaults to true;
+     * batch evaluations set false to skip one narrative model call per run.
+     */
+    narrative: z.boolean().optional(),
   })
   .superRefine((value, ctx) => {
     addChatHistoryIssues(value.messages, value.question, ctx, ["messages"]);
+    const candidates = value.candidates;
+    if (candidates !== undefined) {
+      const seen = new Set<string>();
+      for (const [index, candidate] of candidates.entries()) {
+        if (seen.has(candidate.id)) {
+          ctx.addIssue({
+            code: "custom",
+            message: `Duplicate candidate id "${candidate.id}"`,
+            path: ["candidates", index, "id"],
+          });
+        }
+        seen.add(candidate.id);
+      }
+    }
     const sessions = value.column_sessions;
     if (sessions === undefined) return;
     const labels = Object.keys(sessions);
@@ -502,6 +545,12 @@ export const JudgeResultSchema = z.object({
   passed: z.boolean(),
   reason: z.string(),
   details: z.array(z.string()),
+  /**
+   * Optional graded score in [0, 1]. Deterministic judges leave it absent (a
+   * pass counts as 1 and a fail as 0); the LLM judge reports the rubric score so
+   * selection scoring can aggregate partial credit instead of pass/fail only.
+   */
+  score: z.number().min(0).max(1).nullish(),
 });
 export type JudgeResult = z.infer<typeof JudgeResultSchema>;
 

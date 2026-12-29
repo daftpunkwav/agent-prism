@@ -183,7 +183,12 @@ export async function buildComparisonReport(
   configs: PipelineConfig[],
   eventsByPipeline: Record<string, ArenaEvent[]>,
   metricsByPipeline: Record<string, PipelineMetrics | null>,
-  options: { signal?: AbortSignal; judge?: { answers?: Record<string, string>; passed?: Record<string, boolean> } } = {},
+  options: {
+    signal?: AbortSignal;
+    judge?: { answers?: Record<string, string>; passed?: Record<string, boolean> };
+    /** Set false to skip the narrative model call (batch evaluations without a narrative). */
+    narrative?: boolean;
+  } = {},
 ): Promise<ComparisonReport> {
   const columnData: ComparisonReport["columns"] = {};
   const trajectoriesByColumn: Record<string, TrajectoryScore> = {};
@@ -211,7 +216,8 @@ export async function buildComparisonReport(
     };
   }
 
-  const narrative = await generateNarrative(deps, request, columnData, options);
+  const narrative =
+    options.narrative === false ? "" : await generateNarrative(deps, request, columnData, options);
   // Ablation rows turn "did this dimension matter" into numbers: tool profiles,
   // trajectory scores, and judge verdicts per column. Absent judging inputs, verdicts stay null
   // (behavior profile without scoring); the field itself is always present.
@@ -229,7 +235,7 @@ export async function buildComparisonReport(
   }
   const ablationRows = ablateComparison(ablationInput);
   const groundedNarrative =
-    narrative + "\n\n[Ablation]\n" + ablationSummary(ablationRows);
+    narrative.trim() === "" ? narrative : narrative + "\n\n[Ablation]\n" + ablationSummary(ablationRows);
   return {
     dimension: request.dimension,
     question: request.question,

@@ -32,8 +32,10 @@ function extractCode(text: string): string {
   return text.trim();
 }
 
-function result(passed: boolean, reason: string, details: string[] = []): JudgeResult {
-  return { passed, reason, details };
+function result(passed: boolean, reason: string, details: string[] = [], score?: number): JudgeResult {
+  // Deterministic judges leave `score` absent (pass = 1 / fail = 0); the LLM
+  // judge carries its rubric score so selection scoring can aggregate partial credit.
+  return score === undefined ? { passed, reason, details } : { passed, reason, details, score };
 }
 
 function checkNumeric(answer: string, spec: JudgeSpec): JudgeResult {
@@ -273,7 +275,7 @@ export function parseLlmJudgeResponse(text: string, spec: JudgeSpec): JudgeResul
   const reason = typeof parsed.reason === "string" && parsed.reason !== "" ? parsed.reason.slice(0, 500) : "LLM judge verdict";
   if (score !== null) {
     const passed = score >= spec.passing_score;
-    return result(passed, reason, [`score=${score}`, `threshold=${spec.passing_score}`]);
+    return result(passed, reason, [`score=${score}`, `threshold=${spec.passing_score}`], score);
   }
   return result(parsed.passed === true, reason);
 }
