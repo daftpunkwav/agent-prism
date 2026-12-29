@@ -75,7 +75,7 @@ projects、builder、threads 的顺序挂载。事实来源为各节引用的 ro
 | 方法 | 路径 | 用途 | 备注 |
 |---|---|---|---|
 | GET | `/api/arena/meta` | dimension 与 baseline 元数据 | 维度卡片及其选项、frameworks、`baseline_defaults`、`baseline_fields`、`model_compare_ready`。UI 可以停在零选择并禁用 run |
-| POST | `/api/arena/run` | 启动一次对比 run | SSE，事件名 `"arena"`。Body：`question` 为 1 至 4000 字符，`dimension` 默认 `framework` 且接受任意已注册的自定义维度 id（未知对比轴在开流前以 422 拒绝），`selections` 至多 16 个维度取值（空数组或省略会以流内 `error` event 失败），可选 `baseline` 覆盖与 `temperature`、回退 `messages` transcript（至多 24 条）、`column_sessions`、`attachments` 至多 5 个且每个 64 KiB 文本、默认 false 的 `interactive`（启用实时 `ask_user`）与 `language`（至多 16 字符）。`onAbort` 取消该 run，abort 记为 `cancelled`。流内失败作为 `error` event 发出，绝不静默关闭 |
+| POST | `/api/arena/run` | 启动一次对比 run | SSE，事件名 `"arena"`。Body：`question` 为 1 至 4000 字符，`dimension` 默认 `framework` 且接受任意已注册的自定义维度 id（未知对比轴在开流前以 422 拒绝），`selections` 至多 16 个维度取值（空数组或省略会以流内 `error` event 失败），可选 `baseline` 覆盖与 `temperature`、回退 `messages` transcript（至多 24 条）、`column_sessions`、`attachments` 至多 5 个且每个 64 KiB 文本、默认 false 的 `interactive`（启用实时 `ask_user`）、`language`（至多 16 字符），可选 `candidates`（1 至 8 个具名整 agent pipeline，各自带完整配置快照；单轴路由被忽略，candidate id 作为列标签），以及可选 `narrative`（设为 false 跳过 LLM 对比叙述）。`onAbort` 取消该 run，abort 记为 `cancelled`。流内失败作为 `error` event 发出，绝不静默关闭 |
 | POST | `/api/arena/answer` | 回答一个待处理的 ask_user 问题 | body 为 `agent_id`、`question_id`、`answer`；无活跃列等待时 404 |
 | GET | `/api/arena/pending-asks` | 等待人工回答的列 | 返回 `{pending}`，每个活跃列为一个 `{agentId, questions}` 条目，含完整待答 ask_user 问题 |
 | POST | `/api/arena/stop-column` | 仅停止一个活跃列 | body `agent_id` 来自列 event；其他列继续运行；被停止的列以 `Column stopped by user` 错误与 failed complete 结算；已结算时 404 |
@@ -84,6 +84,8 @@ projects、builder、threads 的顺序挂载。事实来源为各节引用的 ro
 | POST | `/api/arena/judge` | 评判答案 | `template_id` 与至多 16 条的 `answers` 记录 |
 | POST | `/api/arena/judge-async` | 经异步端口评判答案 | body 与 `/api/arena/judge` 相同；`llm` 模板在异步 judge 已接线时走异步路径，否则回退同步 fail-closed 判定并在结果中说明缺接线 |
 | POST | `/api/arena/matrix` | 1 至 32 个 template cell | SSE，事件名 `"matrix"`；`matrix_progress` 与最终 `matrix_report`；每 cell 失败隔离；同一 abort 语义 |
+| GET | `/api/arena/selection/scenarios` | 内置业务选型场景 | `{scenarios: […]}`（模板已展开、默认值已填充）；仅在选型用例已接线时挂载 |
+| POST | `/api/arena/selection/run` | 业务适配型 agent 选型 | SSE，事件名 `"selection"`。Body：内联 `scenario` 或内置 `scenario_id` 恰好其一，加上 1 至 8 个具名 `candidates`；执行上限 128（`tasks × repetitions × candidates`，至多 16 任务、5 次重复）。准备阶段（未知场景/模板、`none` 或未接线的 LLM judge、执行上限）在开流前校验（422）。按任务 × 重复输出 `selection_progress`，最后一条 `selection_report`；单 trial 失败记作失败 trial 并继续评分；同一 abort 语义，abort 不产出报告。详见 `reference/selection.zh.md` |
 
 ## `route-workspace/src/workspace.ts` 中的 Workspace 文件
 

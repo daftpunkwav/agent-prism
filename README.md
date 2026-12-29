@@ -1,8 +1,10 @@
 # Agent Prism
 
-Multi-pipeline parallel-comparison experiment platform. One question runs across
-different frameworks, prompts, reasoning modes, models, and tool policies, and the
-streamed results are compared side by side.
+Agent Prism selects the agent that fits a concrete business. A selection runs a
+business scenario's task suite across candidate agent pipelines (framework, model,
+prompt, tools, memory, and policies together) and ranks them on quality, cost,
+latency, and reliability under hard constraints. The same runner also supports
+single-axis comparison experiments that isolate one dimension at a time.
 
 ## Quick start
 
@@ -11,6 +13,34 @@ pnpm install
 pnpm dev:server   # Backend Hono HTTP (port 8281)
 pnpm dev:web       # Frontend Next.js (port 8280)
 ```
+
+## Selecting an agent for a business
+
+A scenario pairs realistic tasks with acceptance judges, task weights, critical flags,
+objective weights, and optional hard constraints (allowed frameworks/endpoints/models,
+sandbox/MCP/memory requirements, minimum quality or success rate, and maximum mean
+latency, tokens, or cost). A candidate is a named, complete `PipelineConfig` snapshot;
+an optional pricing table lets the score include USD cost.
+
+Each task × repetition runs all eligible candidates in parallel through the arena, then
+answers are judged and the evidence aggregates into one deterministic `SelectionReport`:
+per-candidate quality, pass/success rates, latency (mean/p95), tokens, cost, normalized
+objective scores, composite score, rank, constraint violations, and an explanation.
+Candidates rejected by capability constraints never spend model calls and stay in the
+report with their reasons.
+
+Built-in business scenarios: `support_reply`, `invoice_extraction`, `policy_research`,
+`sales_analysis`. Define your own inline in a selection spec.
+
+```bash
+pnpm dev:server
+node scripts/select-agent.mjs --spec examples/selection/support-reply.json \
+  --out selection-report.json --md selection-report.md
+```
+
+HTTP: `GET /api/arena/selection/scenarios` and `POST /api/arena/selection/run`
+(SSE: `selection_progress` items, then one `selection_report`). Details are in
+[docs/reference/selection.md](docs/reference/selection.md).
 
 ## Architecture
 
@@ -68,6 +98,7 @@ ui                Shared UI fragments
 | `AgentDriver` | The only framework-driver implementation boundary | implemented by drivers, consumed by ArenaRunner |
 | `DriverLookup` | Lookup port resolving a framework id to a driver | adapted by FrameworkDriverRegistry, consumed by ArenaRunner |
 | `ReportPublisher` | Comparison-report publishing port | adapted by evaluation, consumed by ArenaRunner |
+| `SelectionScorer` | Business-fit filtering and scoring port | implemented by evaluation, consumed by SelectionService |
 
 `CircuitBreaker` is not a contracts port. It is the stateful breaker primitive inside
 `runtime`, with the time source injected at construction, and it is held per endpoint by
@@ -119,8 +150,9 @@ apps/<app>/                composition root (server) and frontend (web); see app
 packages/<family>/<leaf>/  two-level capability families; every leaf ships src/, README.md,
                            package.json, and tsconfig.json (most also ship tests/)
 tests/<journey>/           cross-domain journey tests through @agentprism/* public exports only
-scripts/                   gates (boundaries, deps, export tests, smoke) and the evaluation matrix runner
+scripts/                   gates (boundaries, deps, export tests, smoke), the evaluation matrix runner, and the selection runner
 docs/                      documentation tree; see docs/README.md for the map
+examples/                  sample selection specs
 ```
 
 Each package README states its responsibilities, seam surface, and dependency direction.
@@ -157,13 +189,13 @@ vocabulary.
 | `agent` | Single-column `runAgentExecution` lifecycle |
 | `drivers` | Shared driver run-support kit and ten loop-architecture backends |
 | `dimensions` | Experiment dimension catalog and options |
-| `evaluation` | Judging and comparison reports |
+| `evaluation` | Judging, comparison reports, and the deterministic selection scorer |
 | `providers` | LLM provider config, endpoint catalog, model construction |
 | `arena` | Dimension routing, parallel runner, breaker |
 | `session` | Execution-session ledger with format, outline, projection, query, telemetry, and title leaves |
 | `builder` | Conversational assembly service and turn execution |
 | `sandbox` | Shell-command safety policy, deny-list by default |
-| `application` | Use-case service layer |
+| `application` | Use-case service layer: arena, matrix, selection, sessions, threads, projects |
 | `transport` | Hono HTTP app with domain routes split by `route-*` leaves |
 | `client` | Frontend API client |
 | `arena-view` | Event-stream to presentational semantics: fold, trace, final answer |
