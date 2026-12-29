@@ -16,7 +16,9 @@ import type { ToolArgs, ToolDefinition, ToolExecutionResult, ToolWorkspace } fro
 import { estimateTokensFromChars } from "@agentprism/contracts";
 import { WorkspaceError } from "@agentprism/environment";
 
+import { MAX_FILE } from "./caps.js";
 import { boundText } from "./spill.js";
+import { toolTuningValue } from "../tuning.js";
 import { asWorkspaceView } from "./workspace-view.js";
 
 export const APPLY_PATCH_JSON_SCHEMA: Record<string, unknown> = {
@@ -215,9 +217,18 @@ async function executeApplyPatch(workspace: ToolWorkspace, args: ToolArgs): Prom
   }
 
   const notes: string[] = [];
+  const maxFile = toolTuningValue("maxFileChars", MAX_FILE);
   try {
     for (const hunk of hunks) {
       if (hunk.type === "add") {
+        if (hunk.contents.length > maxFile) {
+          return {
+            result: `Error: ${hunk.path} content is ${hunk.contents.length} chars, exceeding the ${maxFile}-char single-write cap`,
+            fileDiff: null,
+            ok: false,
+            code: "workspace_error",
+          };
+        }
         // createFile (not writeFile): "Add File" over an existing file must fail
         // loudly instead of silently clobbering it.
         view.fs.createFile(hunk.path, hunk.contents);
@@ -229,7 +240,26 @@ async function executeApplyPatch(workspace: ToolWorkspace, args: ToolArgs): Prom
         notes.push(`Deleted ${hunk.path}`);
         continue;
       }
-      const updated = applyChunks(view.fs.readFile(hunk.path), hunk.chunks);
+      // Same single-file cap as write/edit: read a bounded head first so an
+      // oversized file never materializes in memory through this tool either.
+      const head = view.fs.readFileHead(hunk.path, maxFile + 1);
+      if (head.truncated || head.text.length > maxFile) {
+        return {
+          result: `Error: ${hunk.path} exceeds the ${maxFile}-char single-write cap; split the change into smaller files`,
+          fileDiff: null,
+          ok: false,
+          code: "workspace_error",
+        };
+      }
+      const updated = applyChunks(head.text, hunk.chunks);
+      if (updated.length > maxFile) {
+        return {
+          result: `Error: patched ${hunk.path} would be ${updated.length} chars, exceeding the ${maxFile}-char single-write cap`,
+          fileDiff: null,
+          ok: false,
+          code: "workspace_error",
+        };
+      }
       // A same-path "*** Move to:" is a plain update: writing then deleting the
       // same path would erase the just-edited file instead of editing in place.
       const movePath = hunk.movePath !== hunk.path ? hunk.movePath : undefined;

@@ -164,7 +164,13 @@ function recordBatch(workspace: ToolWorkspace, questions: AskedQuestion[], answe
     // Missing or corrupt log starts fresh; the current questions still land below.
   }
   // No Clock port reaches tool handlers: order by append sequence instead of wall time.
-  stored.push({ seq: stored.length, questions, answers: answers?.answered ? answers.answers : undefined });
+  // Derive the next seq from the retained tail, not the capped array length: once
+  // the cap shifts old records out, length stays at the cap and would repeat the
+  // same seq forever.
+  const last = stored[stored.length - 1] as { seq?: unknown } | undefined;
+  const nextSeq =
+    last !== undefined && typeof last.seq === "number" && Number.isFinite(last.seq) ? last.seq + 1 : stored.length;
+  stored.push({ seq: nextSeq, questions, answers: answers?.answered ? answers.answers : undefined });
   while (stored.length > MAX_STORED_RECORDS) stored.shift();
   view.fs.writeFile(ASK_USER_STORE_FILE, `${JSON.stringify(stored, null, 2)}\n`);
 }
