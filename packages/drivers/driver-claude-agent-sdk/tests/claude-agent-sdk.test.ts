@@ -328,7 +328,7 @@ describe("ClaudeAgentSdkDriver", () => {
             type: "result",
             subtype: "success",
             result: "The answer is 4.",
-            usage: { input_tokens: 10, output_tokens: 5 },
+            usage: { input_tokens: 10, cache_read_input_tokens: 100, cache_creation_input_tokens: 5, output_tokens: 5 },
           },
         ]),
       );
@@ -343,8 +343,12 @@ describe("ClaudeAgentSdkDriver", () => {
         expect(streamed).toBe("The answer is 4.");
         expect(events.filter((event) => event.type === "thought" && event.content === "The answer is 4.")).toHaveLength(0);
         const lastTokens = events.filter((event) => event.type === "token_update").at(-1);
-        expect(lastTokens?.token_stats?.input_tokens).toBe(10);
+        // Anthropic cache tokens count as input: 10 + 100 read + 5 created.
+        expect(lastTokens?.token_stats?.input_tokens).toBe(115);
         expect(lastTokens?.token_stats?.output_tokens).toBe(5);
+        // Comparison runs must not persist the CLI transcript under the user's home.
+        const queryArgs = queryMock.mock.calls.at(-1)?.[0] as { options?: { persistSession?: boolean } } | undefined;
+        expect(queryArgs?.options?.persistSession).toBe(false);
         const terminal = events.at(-1);
         expect(terminal?.type).toBe("complete");
         expect((terminal as ArenaEvent & { metrics: { success: boolean } }).metrics.success).toBe(true);

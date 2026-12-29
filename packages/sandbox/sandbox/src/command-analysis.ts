@@ -201,6 +201,11 @@ export function parseShellCommand(command: string, platform: string = process.pl
         pendingRedirect = ">";
       }
       i++;
+      // Clobber (`>|`) and fd-duplication (`>&`) suffixes belong to the redirect
+      // operator: consuming them keeps the target word attached to this segment.
+      // Leaving them behind made `echo hi >| cat` parse as two safe heads and
+      // silently dropped the write target from the review.
+      if (command[i] === "|" || command[i] === "&") i++;
       continue;
     }
     if (ch === "<") {

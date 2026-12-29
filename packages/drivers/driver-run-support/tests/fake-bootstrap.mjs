@@ -49,5 +49,28 @@ if (scenario === "happy") {
   // settlement race — a cancelled session reports the abort, not the answer.
   emit({ type: "final", answer: "bridge answer" });
   setInterval(() => {}, 1_000);
+} else if (scenario === "env") {
+  // Reports the child's effective environment to lock the secret-stripping and
+  // UTF-8 defaults without spawning an ad-hoc interpreter script.
+  const rl = createInterface({ input: process.stdin });
+  rl.on("line", (line) => {
+    let message;
+    try {
+      message = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (message.type === "start") {
+      emit({
+        type: "final",
+        answer: [
+          process.env.OPENAI_API_KEY ?? "absent",
+          process.env.PYTHONUTF8 ?? "unset",
+          process.env.PYTHONIOENCODING ?? "unset",
+        ].join("|"),
+      });
+      process.exit(0);
+    }
+  });
 }
 // scenario "silent": exit with no protocol lines at all.

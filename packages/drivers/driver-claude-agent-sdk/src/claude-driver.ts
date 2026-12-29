@@ -73,6 +73,23 @@ interface MessageLike {
   rate_limit_info?: { status?: unknown } | undefined;
 }
 
+function usageNumber(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+/**
+ * Anthropic reports cached prompt tokens in separate fields. Folding them into
+ * `input_tokens` keeps the Claude column's input/cost ledger comparable with the
+ * other providers, which already count cache reads inside their input total.
+ */
+function usageWithCache(usage: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
+  if (usage === undefined) return undefined;
+  const cached =
+    usageNumber(usage["cache_creation_input_tokens"]) + usageNumber(usage["cache_read_input_tokens"]);
+  if (cached <= 0) return usage;
+  return { ...usage, input_tokens: usageNumber(usage["input_tokens"]) + cached };
+}
+
 /** Reads the content block array of a message (string content counts as one text block). */
 function contentBlocks(value: unknown): BlockLike[] {
   if (typeof value === "string") return [{ type: "text", text: value }];
@@ -232,6 +249,9 @@ export class ClaudeAgentSdkDriver implements AgentDriver {
           settingSources: [],
           includePartialMessages: true,
           abortController: abort,
+          // Comparison runs are stateless: never persist the CLI transcript
+          // under the developer's ~/.claude projects directory.
+          persistSession: false,
           ...(cliPath !== undefined ? { pathToClaudeCodeExecutable: cliPath } : {}),
           ...(Number.isFinite(turnBudget) ? { maxTurns: turnBudget } : {}),
         },
@@ -358,7 +378,7 @@ export class ClaudeAgentSdkDriver implements AgentDriver {
             }
             case "result": {
               yield this.thoughtEnd(state);
-              recordAdapterUsage(message.usage as Record<string, unknown> | undefined, tracker);
+              recordAdapterUsage(usageWithCache(message.usage as Record<string, unknown> | undefined), tracker);
               yield tokenUpdateEvent({
                 pipeline: label,
                 token_stats: tracker.asDict(),

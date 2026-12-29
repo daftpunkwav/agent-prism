@@ -251,6 +251,16 @@ async function executeBashSession(workspace: ToolWorkspace, args: ToolArgs, sign
       SHELLS.set(view.root, { shell, cursor: 0, seq: 0, sendTail: Promise.resolve() });
       return { result: `Shell started (pid ${shell.pid ?? "unknown"}): send commands, close when done`, fileDiff: null, ok: true };
     }
+    if (action === "send" && workspace.sandbox !== undefined) {
+      // A shell started in an earlier unsandboxed turn survives workspace reuse;
+      // `send` must reject it under the OS sandbox just like `start` does.
+      return {
+        result: "Error: sandbox_mode=os is enabled but bash_session cannot enforce the OS write sandbox; use bash/run_job (sandboxed) or disable sandbox_mode for shell sessions",
+        fileDiff: null,
+        ok: false,
+        code: "workspace_error",
+      };
+    }
     const record = SHELLS.get(view.root);
     if (record === undefined || !record.shell.alive()) {
       if (record !== undefined) SHELLS.delete(view.root);

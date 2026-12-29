@@ -58,6 +58,20 @@ describe("parseV4aPatch", () => {
     expect(hunks[2]).toEqual({ type: "delete", path: "junk.txt" });
   });
 
+  it("refuses an added file above the single-write cap", async () => {
+    const ws = tempWorkspace();
+    try {
+      const huge = "a".repeat(300_000);
+      const patch = ["*** Begin Patch", "*** Add File: huge.txt", `+${huge}`, "*** End Patch"].join("\n");
+      const outcome = await applyPatchTool.execute(ws, { patch });
+      expect(outcome.ok).toBe(false);
+      expect(outcome.result).toContain("single-write cap");
+      expect(ws.fs.exists("huge.txt")).toBe(false);
+    } finally {
+      ws.cleanup();
+    }
+  });
+
   it("rejects missing markers and invalid lines", () => {
     expect(() => parseV4aPatch("no markers")).toThrow();
     expect(() => parseV4aPatch("*** Begin Patch\nbogus line\n*** End Patch")).toThrow();
@@ -147,4 +161,3 @@ describe("applyPatchTool", () => {
     }
   });
 });
-

@@ -104,15 +104,16 @@ export async function* runAutogenFrameworkBridge(options: AutogenBridgeOptions):
 
   const handlers: ChildBridgeHandlers = {
     llmComplete: async (request) => {
-      stats.turns += 1;
-      stats.step += 1;
-      if (stats.turns > maxSteps) {
+      if (stats.turns >= maxSteps) {
         // The child's own bound counts chat messages, not model calls, and a
         // reflecting turn spends several: past this column's step budget the host
         // stops paying for completions and pushes the chat to wrap up (the same
-        // enforcement the crewai bridge applies for its unbounded child).
-        return BRIDGE_BUDGET_EXHAUSTED_NOTE;
+        // enforcement the crewai bridge applies for its unbounded child). The
+        // completion keeps the JSON envelope protocol: real bootstraps parse it.
+        return JSON.stringify({ content: BRIDGE_BUDGET_EXHAUSTED_NOTE, toolCalls: [] });
       }
+      stats.turns += 1;
+      stats.step += 1;
       priorToolNames = priorToolNamesFromWire(request.messages);
       let messages = request.messages.map(toLlmMessage);
       if (firstCompletion) {

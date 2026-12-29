@@ -224,6 +224,30 @@ describe("CrewAIDriver hierarchical process", () => {
       vi.unstubAllEnvs();
     }
   });
+
+  it("runs the closing reviewer pass once after CREW_COMPLETE", async () => {
+    vi.stubEnv("ARENA_CREWAI_PROCESS", "hierarchical");
+    try {
+      let streamCalls = 0;
+      const base = stubLlm(
+        ['{"role":"coder","task":"implement it"}', CREW_COMPLETE_KEYWORD],
+        [{ text: "did the work" }, { text: "final answer: crew done" }],
+      );
+      const llm: LlmAdapter = {
+        invoke: (messages, options) => base.invoke(messages, options),
+        async *stream(messages, options) {
+          streamCalls += 1;
+          yield* base.stream(messages, options);
+        },
+      };
+      const events = await collect(new CrewAIDriver(), contextWith(llm));
+      // One coder worker turn plus one closing reviewer pass; no duplicate reviewer.
+      expect(streamCalls).toBe(2);
+      expect(extractAnswerFromEvents(events)).toBe("final answer: crew done");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 });
 
 describe("crew primitives", () => {

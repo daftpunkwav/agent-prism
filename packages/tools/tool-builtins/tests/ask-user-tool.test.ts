@@ -75,6 +75,26 @@ describe("askUserTool", () => {
       ws.cleanup();
     }
   });
+
+  it("keeps the audit sequence monotonic after the record cap trims older entries", async () => {
+    const ws = tempWorkspace();
+    try {
+      // A full retained window whose seqs end at 49: the capped array length is
+      // also 50, so deriving seq from length would repeat 49 forever.
+      const prior = Array.from({ length: 50 }, (_, index) => ({ seq: index, questions: [] }));
+      ws.fs.writeFile(ASK_USER_STORE_FILE, JSON.stringify(prior));
+      await askUserTool.execute(ws, { questions: [{ question: "over cap one?" }] });
+      let stored = JSON.parse(ws.fs.readFile(ASK_USER_STORE_FILE)) as Array<{ seq: number }>;
+      expect(stored).toHaveLength(50);
+      expect(stored[stored.length - 1]?.seq).toBe(50);
+      await askUserTool.execute(ws, { questions: [{ question: "over cap two?" }] });
+      stored = JSON.parse(ws.fs.readFile(ASK_USER_STORE_FILE)) as Array<{ seq: number }>;
+      expect(stored).toHaveLength(50);
+      expect(stored[stored.length - 1]?.seq).toBe(51);
+    } finally {
+      ws.cleanup();
+    }
+  });
 });
 
 describe("liveAskUserTool", () => {

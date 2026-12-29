@@ -314,6 +314,9 @@ def _tool_schema(tool: Any) -> dict[str, Any]:
 
 async def main() -> None:
     session = BridgeSession()
+    # Windows consoles default to a legacy code page; the bridge wire is UTF-8.
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+    sys.stdout.reconfigure(encoding="utf-8")
     start_raw = sys.stdin.readline()
     if not start_raw:
         return
@@ -380,12 +383,17 @@ async def main() -> None:
         async for message in team.run_stream(task=task_prompt):
             source = getattr(message, "source", "")
             content = getattr(message, "content", "")
-            if source in (CODER_NAME, REVIEWER_NAME) and isinstance(content, str) and content:
-                session.send({"type": "event", "kind": "assistant", "speaker": source, "content": content})
-                if source == CODER_NAME:
-                    last_coder = content
-                else:
-                    last_reviewer = content
+            if source in (CODER_NAME, REVIEWER_NAME):
+                if isinstance(content, str) and content:
+                    session.send({"type": "event", "kind": "assistant", "speaker": source, "content": content})
+                    if source == CODER_NAME:
+                        last_coder = content
+                    else:
+                        last_reviewer = content
+                elif source == CODER_NAME:
+                    # A coder turn with structured/tool-call content has no final
+                    # text; the earlier status text must not become the answer.
+                    last_coder = ""
     except Exception as error:  # noqa: BLE001 - the failure must cross the bridge
         session.send({"type": "error", "message": f"{type(error).__name__}: {error}"})
         return

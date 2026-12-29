@@ -10,7 +10,7 @@
  */
 
 /** Fence tags rendered by the shared prompt blocks. */
-export type FenceTag = "workspace_instructions" | "retrieved_doc" | "file_mention";
+export type FenceTag = "workspace_instructions" | "retrieved_doc" | "file_mention" | "memory_recall" | "skill_preload";
 
 /**
  * Literal patterns, one per known fence tag. Literals (never a tag-derived
@@ -21,6 +21,8 @@ const CLOSE_TAG_PATTERNS: Record<FenceTag, RegExp> = {
   workspace_instructions: /<\/\s*workspace_instructions\b[^>]*>/gi,
   retrieved_doc: /<\/\s*retrieved_doc\b[^>]*>/gi,
   file_mention: /<\/\s*file_mention\b[^>]*>/gi,
+  memory_recall: /<\/\s*memory_recall\b[^>]*>/gi,
+  skill_preload: /<\/\s*skill_preload\b[^>]*>/gi,
 };
 
 /**

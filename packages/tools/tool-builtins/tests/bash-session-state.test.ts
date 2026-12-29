@@ -108,6 +108,26 @@ describe("bash_session tool", () => {
     }
   });
 
+  it("refuses send under the OS sandbox even when the shell was started unsandboxed", async () => {
+    const ws = tempWorkspace();
+    try {
+      const shell = new FakeShell();
+      mockSpawn.mockReturnValue(shell);
+      expect((await bashSessionTool.execute(ws, { action: "start" })).ok).toBe(true);
+      // Same workspace root, now carrying the OS sandbox hint (workspace reuse
+      // across turns is exactly how a previously started shell can survive).
+      const sandboxed = { ...ws, sandbox: { writableRoots: [ws.root] } };
+      const out = await bashSessionTool.execute(sandboxed, { action: "send", command: "echo hi" });
+      expect(out.ok).toBe(false);
+      expect(out.result).toContain("bash_session cannot enforce the OS write sandbox");
+      expect(shell.alive()).toBe(true);
+      await bashSessionTool.execute(ws, { action: "close" });
+    } finally {
+      await bashSessionTool.execute(ws, { action: "close" }).catch(() => {});
+      ws.cleanup();
+    }
+  });
+
   it("starts a shell and reports its pid", async () => {
     const ws = tempWorkspace();
     try {

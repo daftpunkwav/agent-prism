@@ -162,6 +162,69 @@ describe("runVerificationLoop", () => {
     expect(events.filter((e) => e.type === "verify").some((e) => e.content.includes("provider 401"))).toBe(true);
   });
 
+  it("marks the terminal complete failed when the final judge verdict fails", async () => {
+    const invoke = vi.fn().mockResolvedValue({ text: '{"passed": false, "reason": "wrong"}', toolCalls: [] });
+    const feedback: { text: string; verificationFailed?: boolean } = { text: "" };
+    const events: ArenaEvent[] = [];
+    for await (const event of runVerificationLoop(
+      {
+        level: "verify",
+        question: "q",
+        llm: { invoke, stream: vi.fn() },
+        feedback,
+        pipelineLabel: "col",
+        workspaceName: "ws",
+        maxRetries: { verify: 1 },
+      },
+      async function* () {
+        yield thought("wrong answer");
+        yield complete();
+      },
+    )) {
+      events.push(event);
+    }
+
+    const completes = events.filter((event) => event.type === "complete");
+    expect(completes).toHaveLength(1);
+    expect(completes[0]?.metrics?.success).toBe(false);
+    expect(completes[0]?.metrics?.steps).toBe(1);
+    expect(feedback.verificationFailed).toBe(true);
+    expect(events.filter((event) => event.type === "verify").map((event) => event.passed)).toEqual([false]);
+  });
+
+  it("emits the held complete on an early judge pass before the retry cap", async () => {
+    let attempts = 0;
+    const invoke = vi.fn().mockResolvedValue({ text: '{"passed": true, "reason": "ok"}', toolCalls: [] });
+    const feedback: { text: string; verificationFailed?: boolean } = { text: "" };
+    const events: ArenaEvent[] = [];
+    for await (const event of runVerificationLoop(
+      {
+        level: "verify",
+        question: "q",
+        llm: { invoke, stream: vi.fn() },
+        feedback,
+        pipelineLabel: "col",
+        workspaceName: "ws",
+      },
+      async function* () {
+        attempts += 1;
+        yield thought("good answer");
+        yield complete();
+      },
+    )) {
+      events.push(event);
+    }
+
+    expect(attempts).toBe(1);
+    expect(invoke).toHaveBeenCalledTimes(1);
+    const completes = events.filter((event) => event.type === "complete");
+    expect(completes).toHaveLength(1);
+    expect(completes[0]?.metrics?.success).toBe(true);
+    expect(feedback.verificationFailed).toBe(false);
+    // The complete lands after the verify event that decided its success.
+    expect(events.map((event) => event.type).slice(-2)).toEqual(["verify", "complete"]);
+  });
+
   it("honors a retry cap override below the built-in default", async () => {
     let attempts = 0;
     // Every judge call fails: the loop would retry to the default cap (2) without the override.

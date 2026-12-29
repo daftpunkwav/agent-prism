@@ -63,15 +63,70 @@ const MAX_LINE_BUFFER_CHARS = 1_000_000;
 const LINE_BUFFER_TAIL_CHARS = 64_000;
 
 /**
+ * Minimal environment allowlist for the interpreter child. The bridge protocol
+ * carries model credentials on stdin only; inheriting the full host environment
+ * would expose every provider key and unrelated secret to third-party framework
+ * packages. Python's UTF-8 mode is forced so non-ASCII prompts survive the pipes
+ * on Windows consoles whose default encoding is not UTF-8.
+ */
+const CHILD_ENV_ALLOWLIST = [
+  "PATH",
+  "Path",
+  "SYSTEMROOT",
+  "SystemRoot",
+  "WINDIR",
+  "TEMP",
+  "TMP",
+  "TMPDIR",
+  "HOME",
+  "USERPROFILE",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "COMSPEC",
+  "PATHEXT",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "PYTHONPATH",
+  "PYTHONHOME",
+  "PYTHONUSERBASE",
+  "VIRTUAL_ENV",
+  "CONDA_PREFIX",
+  "CONDA_DEFAULT_ENV",
+  "ARENA_PYTHON",
+  "ARENA_CREWAI_PROCESS",
+  // Test fixture selector read only by the scripted fake bootstraps.
+  "FAKE_SCENARIO",
+];
+
+function childProcessEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const key of CHILD_ENV_ALLOWLIST) {
+    const value = process.env[key];
+    if (value !== undefined) env[key] = value;
+  }
+  env["PYTHONUTF8"] = "1";
+  env["PYTHONIOENCODING"] = "utf-8";
+  return env;
+}
+
+/**
  * Runs one bootstrap session to completion. Resolves with the final answer on
  * success, or a failure object when the child errored, exited without a final,
  * or the signal aborted (message carries the abort reason).
  */
 export function runChildBridge(options: ChildBridgeOptions): Promise<ChildBridgeOutcome> {
+  // A pre-aborted signal never fires the listener below, so the child would run
+  // to completion and even report success. Fail before spawning anything.
+  if (options.signal?.aborted === true) {
+    const reason = options.signal.reason instanceof Error ? options.signal.reason.message : "aborted";
+    return Promise.resolve({ ok: false, message: reason });
+  }
   return new Promise((resolve) => {
     const child: ChildProcess = spawn(options.command, options.args, {
       cwd: options.cwd,
       stdio: ["pipe", "pipe", "pipe"],
+      env: childProcessEnv(),
       // The bootstrap is a plain interpreter invocation; a shell adds quoting
       // risk and nothing else.
       shell: false,
@@ -81,6 +136,7 @@ export function runChildBridge(options: ChildBridgeOptions): Promise<ChildBridge
     let finalAnswer: string | null = null;
     let errorMessage: string | null = null;
     let settled = false;
+    let onAbort: (() => void) | null = null;
 
     const writeLine = (payload: HostToChild): void => {
       if (child.stdin?.writable) child.stdin.write(`${JSON.stringify(payload)}\n`);
@@ -96,6 +152,7 @@ export function runChildBridge(options: ChildBridgeOptions): Promise<ChildBridge
     const finish = (outcome: ChildBridgeOutcome): void => {
       if (settled) return;
       settled = true;
+      if (onAbort !== null) options.signal?.removeEventListener("abort", onAbort);
       resolve(outcome);
     };
 
@@ -256,17 +313,14 @@ export function runChildBridge(options: ChildBridgeOptions): Promise<ChildBridge
       finish({ ok: false, message: errorMessage });
     });
 
-    options.signal?.addEventListener(
-      "abort",
-      () => {
-        errorMessage = options.signal?.reason instanceof Error ? options.signal.reason.message : "aborted";
-        // The explicit abort supersedes the idle watchdog: one force-kill timer is enough.
-        clearIdleTimer();
-        child.kill();
-        scheduleForceKill();
-      },
-      { once: true },
-    );
+    onAbort = () => {
+      errorMessage = options.signal?.reason instanceof Error ? options.signal.reason.message : "aborted";
+      // The explicit abort supersedes the idle watchdog: one force-kill timer is enough.
+      clearIdleTimer();
+      child.kill();
+      scheduleForceKill();
+    };
+    options.signal?.addEventListener("abort", onAbort, { once: true });
 
     armIdleTimer();
     writeLine(options.start);

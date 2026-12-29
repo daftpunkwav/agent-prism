@@ -107,18 +107,19 @@ export async function* runCrewaiFrameworkBridge(options: CrewaiBridgeOptions): A
 
   const handlers: ChildBridgeHandlers = {
     llmComplete: async (request) => {
-      stats.turns += 1;
-      stats.step += 1;
-      if (stats.turns > maxSteps) {
+      if (stats.turns >= maxSteps) {
         // The crewai bootstrap has no internal budget knob: a crew looping on
         // a task would keep consuming the arena model. Past the budget, stop
         // paying for completions and push the crew to wrap up. Verified against
         // crewai 1.15: the host really stops paying (no further model calls),
         // and crewai may end the crew through its own agent-retry path (it
         // parses a completion that does not fit its output protocol); this
-        // column's contract is the bound, not the framework's failure text.
-        return BRIDGE_BUDGET_EXHAUSTED_NOTE;
+        // column's contract is the bound, not the framework's failure text. The
+        // completion keeps the JSON envelope protocol: real bootstraps parse it.
+        return JSON.stringify({ content: BRIDGE_BUDGET_EXHAUSTED_NOTE, toolCalls: [] });
       }
+      stats.turns += 1;
+      stats.step += 1;
       priorToolNames = priorToolNamesFromWire(request.messages);
       let messages: LlmMessage[] = request.messages.map(toLlmMessage);
       if (firstCompletion) {
