@@ -43,6 +43,14 @@ function testDeps() {
         yield { kind: "report", report: { cells: [] } };
       },
     },
+    selection: {
+      listScenarios: vi.fn(() => [{ id: "support_reply", name: "Support" }]),
+      prepare: vi.fn(() => ({ scenario: { name: "s" }, candidates: [] })),
+      runSelection: vi.fn(async function* () {
+        yield { type: "selection_progress", task_id: "t1", trial: 1, status: "started", error: "" };
+        yield { type: "selection_report", report: { id: "sel-1" } };
+      }),
+    },
   } as unknown as HttpApplicationDeps;
   const app = createHttpApplication(deps);
   registerArenaRoutes(app, deps);
@@ -129,5 +137,86 @@ describe("arena routes", () => {
     const text = await res.text();
     expect(text).toContain('"type":"matrix_progress"');
     expect(text).toContain('"type":"matrix_report"');
+  });
+
+  it("lists selection scenarios and streams selection progress plus the report", async () => {
+    const { app, deps } = testDeps();
+    const selection = (deps as unknown as {
+      selection: {
+        listScenarios: ReturnType<typeof vi.fn>;
+        prepare: ReturnType<typeof vi.fn>;
+        runSelection: ReturnType<typeof vi.fn>;
+      };
+    }).selection;
+    const scenarios = await app.request("/api/arena/selection/scenarios");
+    expect(scenarios.status).toBe(200);
+    expect((await scenarios.json()).scenarios).toHaveLength(1);
+    expect(selection.listScenarios).toHaveBeenCalledOnce();
+
+    const res = await app.request("/api/arena/selection/run", {
+      method: "POST",
+      body: JSON.stringify({
+        scenario_id: "support_reply",
+        candidates: [{ id: "a", config: { framework: "native" } }],
+      }),
+      headers: { "Content-Type": "application/json" },
+    });
+    expect(res.status).toBe(200);
+    const text = await res.text();
+    expect(text).toContain("event: selection");
+    expect(text).toContain('"type":"selection_progress"');
+    expect(text).toContain('"type":"selection_report"');
+    expect(selection.prepare).toHaveBeenCalledOnce();
+    expect(selection.runSelection).toHaveBeenCalledOnce();
+  });
+
+  it("validates a selection request before opening its stream", async () => {
+    const { app, deps } = testDeps();
+    const selection = (deps as unknown as {
+      selection: { prepare: ReturnType<typeof vi.fn>; runSelection: ReturnType<typeof vi.fn> };
+    }).selection;
+    selection.prepare.mockImplementation(() => {
+      throw new Error("validation failed");
+    });
+    const res = await app.request("/api/arena/selection/run", {
+      method: "POST",
+      body: JSON.stringify({
+        scenario_id: "support_reply",
+        candidates: [{ id: "a", config: { framework: "native" } }],
+      }),
+      headers: { "Content-Type": "application/json" },
+    });
+    expect(res.status).not.toBe(200);
+    const text = await res.text();
+    expect(text).not.toContain("event: selection");
+    expect(selection.runSelection).not.toHaveBeenCalled();
+  });
+
+  it("skips the dimension assertion for named-candidate runs but keeps it for axis runs", async () => {
+    const { app, deps } = testDeps();
+    const run = await app.request("/api/arena/run", {
+      method: "POST",
+      body: JSON.stringify({
+        question: "q",
+        candidates: [{ id: "a", config: { framework: "native" } }],
+        messages: [],
+      }),
+      headers: { "Content-Type": "application/json" },
+    });
+    expect(run.status).toBe(200);
+    expect(deps.arena.assertKnownDimension).not.toHaveBeenCalled();
+
+    const axisRun = await app.request("/api/arena/run", {
+      method: "POST",
+      body: JSON.stringify({
+        question: "q",
+        dimension: "framework",
+        selections: ["native"],
+        messages: [],
+      }),
+      headers: { "Content-Type": "application/json" },
+    });
+    expect(axisRun.status).toBe(200);
+    expect(deps.arena.assertKnownDimension).toHaveBeenCalledWith("framework");
   });
 });

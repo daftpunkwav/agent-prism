@@ -16,6 +16,7 @@ export * from "./field-values.js";
 export * from "./router.js";
 export * from "./provider-dimension-sync.js";
 export * from "./task-templates.js";
+export * from "./business-scenarios.js";
 export * from "./capability-options.js";
 export * from "./custom-dimension-rows.js";
 export { customDimension, listCustomDimensions, registerCustomDimensions } from "@agentprism/harness";

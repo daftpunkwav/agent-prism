@@ -7,7 +7,7 @@
  */
 
 import type { HttpApplicationDeps } from "@agentprism/http-runtime";
-import { ArenaAnswerRequestSchema, ArenaRunRequestSchema, ArenaStopColumnRequestSchema, JudgeRequestSchema, MatrixRequestSchema, systemErrorEvent, sanitizeErrorMessage } from "@agentprism/contracts";
+import { ArenaAnswerRequestSchema, ArenaRunRequestSchema, ArenaStopColumnRequestSchema, JudgeRequestSchema, MatrixRequestSchema, SelectionRunRequestSchema, systemErrorEvent, sanitizeErrorMessage } from "@agentprism/contracts";
 import { parseJsonBody, settingsOf, streamSSE, type HttpApp } from "@agentprism/http-runtime";
 
 /** Arena experiment-domain routes: metadata / SSE run stream / templates / judging. */
@@ -42,8 +42,11 @@ export function registerArenaRoutes(app: HttpApp, deps: HttpApplicationDeps): vo
   app.post("/api/arena/run", async (c) => {
     const request = await parseJsonBody(c, ArenaRunRequestSchema);
     // The dimension axis is validated before the stream opens: an unknown id is a
-    // 422 like any other invalid request, never a mid-stream system error.
-    deps.arena.assertKnownDimension(request.dimension);
+    // 422 like any other invalid request, never a mid-stream system error. Named
+    // candidate runs carry their full configs and ignore the per-axis routing.
+    if (request.candidates === undefined || request.candidates.length === 0) {
+      deps.arena.assertKnownDimension(request.dimension);
+    }
     const abortController = new AbortController();
     return streamSSE(c, async (stream) => {
       stream.onAbort(() => abortController.abort());
@@ -128,4 +131,45 @@ export function registerArenaRoutes(app: HttpApp, deps: HttpApplicationDeps): vo
       }
     });
   });
+
+  // Business agent selection: only mounted when the use case is wired.
+  const selection = deps.selection;
+  if (selection !== undefined) {
+    app.get("/api/arena/selection/scenarios", (c) => c.json({ scenarios: selection.listScenarios() }));
+
+    app.post("/api/arena/selection/run", async (c) => {
+      const request = await parseJsonBody(c, SelectionRunRequestSchema);
+      // Scenario/template/judge validation happens before the stream opens so an
+      // invalid request stays an HTTP 422 instead of a mid-stream system error.
+      selection.prepare(request);
+      const abortController = new AbortController();
+      return streamSSE(c, async (stream) => {
+        stream.onAbort(() => abortController.abort());
+        const heartbeat = setInterval(() => {
+          if (!abortController.signal.aborted) {
+            void stream.write(": ping\n\n").catch(() => undefined);
+          }
+        }, settingsOf(c).sseHeartbeatMs);
+        try {
+          for await (const item of selection.runSelection(request, { signal: abortController.signal })) {
+            if (abortController.signal.aborted) break;
+            await stream.writeSSE({ event: "selection", data: JSON.stringify(item) });
+          }
+        } catch (error) {
+          if (!abortController.signal.aborted) {
+            try {
+              await stream.writeSSE({
+                event: "selection",
+                data: JSON.stringify(systemErrorEvent(sanitizeErrorMessage(error), deps.clock.now())),
+              });
+            } catch {
+              // Client is gone; the original error is already recorded upstream.
+            }
+          }
+        } finally {
+          clearInterval(heartbeat);
+        }
+      });
+    });
+  }
 }

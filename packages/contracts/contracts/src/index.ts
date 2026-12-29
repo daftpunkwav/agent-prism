@@ -51,3 +51,4 @@ export * from "./trajectory-judge.js";
 export * from "./mcp-schema.js";
 export * from "./memory-port.js";
 export * from "./runtime-knobs.js";
+export * from "./selection.js";

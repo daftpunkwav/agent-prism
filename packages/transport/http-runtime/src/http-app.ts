@@ -20,7 +20,7 @@ import { cors } from "hono/cors";
 import type { Clock, McpServerConfigView } from "@agentprism/contracts";
 import { isLoopbackHost, sanitizeErrorMessage } from "@agentprism/contracts";
 import { buildCorsOriginList, type RuntimeKnobFieldMeta, type RuntimeKnobs, type Settings } from "@agentprism/config";
-import { AppError, type ArenaLogsService, type ArenaService, type MatrixService, type ProviderService, type ProjectStore, type SessionService, type ThreadService, type WorkspaceFileService } from "@agentprism/application";
+import { AppError, type ArenaLogsService, type ArenaService, type MatrixService, type ProviderService, type ProjectStore, type SelectionService, type SessionService, type ThreadService, type WorkspaceFileService } from "@agentprism/application";
 import { BuilderError, type BuilderService } from "@agentprism/builder-service";
 import { assertBodySize, type HttpApp } from "./route-plumbing.js";
 
@@ -65,6 +65,8 @@ export interface HttpApplicationDeps {
   /** Read side of the per-run column observability logs (events + LLM wire). */
   arenaLogs: ArenaLogsService;
   matrix: MatrixService;
+  /** Business-fit selection use case; absent = selection routes not registered. */
+  selection?: SelectionService;
   providers: ProviderService;
   workspaces: WorkspaceFileService;
   projects: ProjectStore;

@@ -9,7 +9,7 @@
  */
 
 import type { ArenaEvent, ArenaRunRequest, AskUserQuestion, Clock, ColumnRuntimeFactory, ComparisonReport, DriverLookup, HarnessLevel, IdGenerator, MemoryServicePort, ModelCallOutcome, PipelineConfig, PipelineMetrics, ReportPublisher } from "@agentprism/contracts";
-import { arenaErrorEvent, completeEvent, DriverReservedError, sanitizeErrorMessage, systemErrorEvent, systemReportEvent } from "@agentprism/contracts";
+import { arenaErrorEvent, completeEvent, DriverReservedError, PipelineConfigSchema, sanitizeErrorMessage, systemErrorEvent, systemReportEvent } from "@agentprism/contracts";
 import { runAgentExecution, type AgentToolTuning } from "@agentprism/agent";
 import type { McpServerConfig } from "@agentprism/tool-mcp";
 // ContextTuning is a contracts type: read it from its owner, not through the
@@ -155,6 +155,16 @@ export class ArenaRunner {
 
   /** Resolves per-column configs; for non-temperature dimensions the request-level temperature overrides all columns. */
   configsFor(request: ArenaRunRequest): PipelineConfig[] {
+    if (request.candidates !== undefined && request.candidates.length > 0) {
+      // Whole-agent candidates: each column runs its complete config snapshot,
+      // labelled by the candidate id (the events/report aggregation key). The
+      // per-axis routing fields (dimension / selections / baseline / temperature)
+      // do not apply on this path.
+      return request.candidates.map((candidate) => ({
+        ...PipelineConfigSchema.parse(candidate.config),
+        label: candidate.id,
+      }));
+    }
     let configs = this.deps.router.route(request.dimension, request.selections, request.baseline);
     // Hoisted to a const: property narrowing does not survive into the map callback, and a cast would hide that.
     const temperatureOverride = request.temperature;

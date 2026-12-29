@@ -32,6 +32,9 @@ import type {
   Project,
   ProjectCreate,
   ProviderConfig,
+  SelectionRunRequest,
+  SelectionScenario,
+  SelectionStreamEvent,
   TaskTemplate,
   WorkspaceFileEntry,
 } from "./types";
@@ -266,6 +269,69 @@ export async function streamMatrixRun(options: StreamMatrixOptions): Promise<voi
     },
     signal,
   );
+}
+
+/** Selection progress/report item streamed from POST /api/arena/selection/run. */
+export type SelectionStreamItem =
+  | SelectionStreamEvent
+  | { type: "error"; message?: string; pipeline?: string };
+
+/** Named options for streamSelectionRun. */
+export interface StreamSelectionOptions {
+  request: SelectionRunRequest;
+  onItem: (item: SelectionStreamItem) => void;
+  signal?: AbortSignal;
+  onParseError?: (raw: string, err: Error) => void;
+}
+
+/**
+ * Streams a business-fit selection run: per-task progress plus one final report.
+ * Mirrors streamMatrixRun (SSE `selection` events, `[DONE]` guard, abort-silence).
+ */
+export async function streamSelectionRun(options: StreamSelectionOptions): Promise<void> {
+  const { request, onItem, signal, onParseError } = options;
+  let res: Response;
+  try {
+    res = await apiFetch(`${API_BASE}/api/arena/selection/run`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+      body: JSON.stringify(request),
+      signal,
+      timeout: false, // SSE long connection: no timeout
+    });
+  } catch (err) {
+    if (isAbortError(err) || signal?.aborted) return;
+    throw err;
+  }
+  if (!res.ok || !res.body) {
+    throw new ApiError(await responseDetail(res, "Selection run failed"), "http", res.status);
+  }
+  await pumpSSEBlocks(
+    res,
+    (json) => {
+      if (json === "[DONE]") return;
+      let parsed: SelectionStreamItem;
+      try {
+        parsed = JSON.parse(json) as SelectionStreamItem;
+      } catch (err) {
+        if (onParseError) onParseError(json, err as Error);
+        return;
+      }
+      onItem(parsed);
+    },
+    signal,
+  );
+}
+
+/** Lists built-in business selection scenarios; throws ApiError on HTTP failure. */
+export async function fetchSelectionScenarios(options?: { signal?: AbortSignal }): Promise<SelectionScenario[]> {
+  const res = await apiFetch(`${API_BASE}/api/arena/selection/scenarios`, {
+    cache: "no-store",
+    signal: options?.signal,
+  });
+  if (!res.ok) throw new ApiError("Failed to load selection scenarios", "http", res.status);
+  const data = (await res.json()) as { scenarios?: SelectionScenario[] };
+  return data.scenarios ?? [];
 }
 
 /** Lists judging task templates (`templates` payload, never null); throws ApiError on HTTP failure. */

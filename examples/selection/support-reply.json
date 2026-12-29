@@ -1,0 +1,27 @@
+{
+  "scenario_id": "support_reply",
+  "candidates": [
+    {
+      "id": "native-react",
+      "name": "Native ReAct agent",
+      "vendor": "Agent Prism",
+      "version": "1",
+      "config": {
+        "framework": "native",
+        "reasoning": "react",
+        "toolset": "full"
+      }
+    },
+    {
+      "id": "plan-execute",
+      "name": "Plan-Execute agent",
+      "vendor": "Agent Prism",
+      "version": "1",
+      "config": {
+        "framework": "plan_execute",
+        "reasoning": "react",
+        "toolset": "full"
+      }
+    }
+  ]
+}

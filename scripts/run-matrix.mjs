@@ -16,6 +16,8 @@
  * Requires a configured provider (runs spend real model calls).
  */
 
+import { postSseJson } from "./lib/sse-json-events.mjs";
+
 const DEFAULT_BASE = process.env["ARENA_BASE"] ?? "http://localhost:8281";
 
 function argValue(name, fallback) {
@@ -49,38 +51,21 @@ async function main() {
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   let report = null;
   try {
-    const res = await fetch(`${base}/api/arena/matrix`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
-      body: JSON.stringify({ cells }),
+    await postSseJson({
+      url: `${base}/api/arena/matrix`,
+      body: { cells },
+      label: "matrix",
       signal: controller.signal,
-    });
-    if (!res.ok || !res.body) throw new Error(`matrix failed: HTTP ${res.status}`);
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const blocks = buffer.split("\n\n");
-      buffer = blocks.pop() ?? "";
-      for (const block of blocks) {
-        for (const line of block.split("\n")) {
-          if (!line.startsWith("data:")) continue;
-          const payload = line.slice(5).trim();
-          if (payload === "" || payload === "[DONE]") continue;
-          const item = JSON.parse(payload);
-          if (item.type === "matrix_progress") {
-            process.stdout.write(`[${item.status}] ${item.template_id} ${item.score}${item.error ? ` (${item.error})` : ""}\n`);
-          } else if (item.type === "matrix_report") {
-            report = item.report;
-          } else if (item.type === "error") {
-            throw new Error(item.message ?? "matrix stream error");
-          }
+      onEvent: (item) => {
+        if (item.type === "matrix_progress") {
+          process.stdout.write(`[${item.status}] ${item.template_id} ${item.score}${item.error ? ` (${item.error})` : ""}\n`);
+        } else if (item.type === "matrix_report") {
+          report = item.report;
+        } else if (item.type === "error") {
+          throw new Error(item.message ?? "matrix stream error");
         }
       }
-    }
+    });
   } finally {
     clearTimeout(timer);
   }

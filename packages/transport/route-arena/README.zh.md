@@ -3,7 +3,7 @@
 > 语言：**简体中文** | [English](README.md)
 
 Arena 领域路由：`registerArenaRoutes(app, deps)` 挂载 run 启动、column 查询、流式
-event 与 judging endpoint。
+event、judging、matrix 与业务选型 endpoint（仅当用例已接线时才挂载选型路由）。
 
 ## 依赖
 

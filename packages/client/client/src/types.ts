@@ -49,6 +49,27 @@ export type {
 } from "@agentprism/contracts";
 
 export type { ComparisonReport as ComparisonReportPayload } from "@agentprism/contracts";
+/** Business-fit selection contracts: scenarios, candidates, trials, reports, and stream events. */
+export type {
+  SelectionCandidate,
+  SelectionCandidateProfile,
+  SelectionCandidateResult,
+  SelectionConstraints,
+  SelectionObjective,
+  SelectionPricing,
+  SelectionProgress,
+  SelectionReport,
+  SelectionRunRequest,
+  SelectionScenario,
+  SelectionScenarioInput,
+  SelectionScoringResult,
+  SelectionStreamEvent,
+  SelectionTask,
+  SelectionTaskInput,
+  SelectionTaskResult,
+  SelectionTrial,
+  SelectionWeights,
+} from "@agentprism/contracts";
 // Run-log read view + envelope: contract single source (contracts/run-logs), consumed by the frontend through this outlet.
 export type { ColumnLogs, LlmWireRecord, WireLogEntry } from "@agentprism/contracts";
 // History-mode capture helpers: contract single source (contracts/history-mode), used by arena session accumulation.
