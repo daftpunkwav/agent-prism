@@ -3,8 +3,8 @@
  * @description Locks nested delegation: answers, depth cap, failure honesty, shared workspace.
  */
 
-import { describe, expect, it } from "vitest";
-import type { AgentDriver, ArenaEvent, ToolExecutionResult } from "@agentprism/contracts";
+import { describe, expect, it, vi } from "vitest";
+import { PipelineConfigSchema, type AgentDriver, type ArenaEvent, type ToolExecutionResult } from "@agentprism/contracts";
 import type { AgentExecutionContext } from "@agentprism/harness";
 import { collect, testDeps, testSpec } from "./run-fixtures.js";
 
@@ -92,6 +92,80 @@ describe("runAgentExecution subagent delegation", () => {
     // Nested driver errors pass through the anti-leak sanitizer (name only),
     // exactly like top-level run failures: honesty without internals.
     expect(result).toContain("(subagent failed: Error)");
+  });
+
+  it("uses the terminal complete, not an intermediate retry error, as the child outcome", async () => {
+    let result = "";
+    let childAttempts = 0;
+    const complete = (success: boolean): ArenaEvent =>
+      ({
+        type: "complete",
+        pipeline: "col",
+        workspace: "",
+        content: "",
+        tool: "",
+        args: {},
+        result: "",
+        step: 0,
+        passed: null,
+        reason: "",
+        metrics: {
+          success,
+          duration_ms: 1,
+          input_tokens: 0,
+          output_tokens: 0,
+          total_tokens: 0,
+          tool_calls: 0,
+          steps: 1,
+          context_window: 1,
+          max_input_tokens: 1,
+          max_output_tokens: 1,
+          context_usage_pct: 0,
+          input_usage_pct: 0,
+        },
+        message: "",
+        token_stats: null,
+        turn: 0,
+        runId: "",
+        timestamp: 0,
+      }) as ArenaEvent;
+    const probe: AgentDriver = {
+      frameworkId: "retry-probe",
+      displayName: "RetryProbe",
+      async *run(ctx: AgentExecutionContext): AsyncGenerator<ArenaEvent> {
+        if (!ctx.identity.agentId.endsWith("/sub")) {
+          const outcome = await ctx.tools.execute("subagent", { task: "recover from a transient error" });
+          result = outcome.result;
+          yield thought("parent done");
+          return;
+        }
+        childAttempts += 1;
+        if (childAttempts === 1) {
+          yield { ...thought(""), type: "error", message: "transient 503" };
+          yield complete(true);
+          return;
+        }
+        yield thought("recovered answer");
+        yield complete(true);
+      },
+    };
+    const columnRuntime = {
+      llm: { invoke: vi.fn(async () => ({ text: '{"passed": true, "reason": "ok"}', toolCalls: [] })) },
+      llmVendor: null,
+      contextWindow: 128000,
+      maxInputTokens: 120000,
+    };
+    const deps = testDeps();
+    await collect(
+      deps,
+      testSpec(probe, {
+        config: PipelineConfigSchema.parse({ label: "col", harness: "verify", max_steps: 4 }),
+        columnRuntime: columnRuntime as never,
+      }),
+    );
+    expect(childAttempts).toBe(2);
+    expect(result).toContain("recovered answer");
+    expect(result).not.toContain("subagent failed");
   });
 
   it("rejects blank tasks fail-closed", async () => {

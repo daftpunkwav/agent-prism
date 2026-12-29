@@ -10,7 +10,7 @@
 
 import type { LlmMessage } from "@agentprism/contracts";
 import { escapeClosingTag } from "@agentprism/context-mentions";
-import { messageText } from "./message-text.js";
+import { messageText, textFromContent } from "./message-text.js";
 import { applySourceBudget } from "./budget-strategy.js";
 import { applyCheckpointCompaction } from "./checkpoint-strategy.js";
 import { applyTokenBudget } from "./token-budget.js";
@@ -44,6 +44,34 @@ function trimPreservingToolPairs(messages: LlmMessage[], windowSize: number): Ll
   // assistant turn was trimmed away; providers reject orphan tool messages, so drop them.
   const firstOwned = trimmed.findIndex((message) => message.role !== "tool");
   return firstOwned === -1 ? [] : trimmed.slice(firstOwned);
+}
+
+/**
+ * The newest user task in the input: the question this model call is serving.
+ * Injected task-anchor user turns are skipped so the anchor itself is not pinned.
+ */
+function currentTaskMessage(messages: LlmMessage[]): LlmMessage | undefined {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const message = messages[i];
+    if (message === undefined || message.role !== "user") continue;
+    if (textFromContent(message.content).trim().startsWith("[Task anchor]")) continue;
+    return message;
+  }
+  return undefined;
+}
+
+/**
+ * Keeps the current task message in a trimmed window. A long tool loop can push
+ * the user question past every window/budget strategy; without this the model
+ * loses the request it is answering and the system task anchor has nothing left
+ * to derive from. Placed after any leading system/ledger messages.
+ */
+function pinCurrentTask(original: LlmMessage[], prepared: LlmMessage[]): LlmMessage[] {
+  const task = currentTaskMessage(original);
+  if (task === undefined || prepared.includes(task)) return prepared;
+  let index = 0;
+  while (index < prepared.length && prepared[index]?.role === "system") index += 1;
+  return [...prepared.slice(0, index), task, ...prepared.slice(index)];
 }
 
 /** Max chars for the whole overflow summary (fairness cap across turns). */
@@ -145,19 +173,28 @@ export function prepareMessagesForLlm(
   if (strategy === "tool_tail") {
     return [
       ...systems,
-      ...applyToolTail(rest, {
-        windowSize: options.windowSize,
-        budget: options.toolTailBudgetChars,
-        keep: options.toolTailKeepChars,
-      }),
+      ...pinCurrentTask(
+        rest,
+        applyToolTail(rest, {
+          windowSize: options.windowSize,
+          budget: options.toolTailBudgetChars,
+          keep: options.toolTailKeepChars,
+        }),
+      ),
     ];
   }
   if (strategy === "token_budget") {
-    return [...systems, ...applyTokenBudget(rest, { budget: options.tokenBudgetChars, keepTurns: options.tokenBudgetKeepTurns })];
+    return [
+      ...systems,
+      ...pinCurrentTask(
+        rest,
+        applyTokenBudget(rest, { budget: options.tokenBudgetChars, keepTurns: options.tokenBudgetKeepTurns }),
+      ),
+    ];
   }
   if (strategy === "budget") {
     const applied = applySourceBudget(rest, { budgetTokens: options.budgetTokens, charsPerToken: options.charsPerToken });
-    return [...systems, ...applied.messages];
+    return [...systems, ...pinCurrentTask(rest, applied.messages)];
   }
   if (strategy === "checkpoint") {
     // The strategy reads `charsPerToken` into a default-parameter chain, so an
@@ -167,7 +204,7 @@ export function prepareMessagesForLlm(
       compactTargetTokens: options.compactTargetTokens,
       charsPerToken: options.charsPerToken,
     });
-    return [...systems, ...applied.messages];
+    return [...systems, ...pinCurrentTask(rest, applied.messages)];
   }
 
   const windowSize = options.windowSize ?? 12;
@@ -186,6 +223,7 @@ export function prepareMessagesForLlm(
   } else if (rest.length > windowSize) {
     working = trimPreservingToolPairs(rest, windowSize);
   }
+  working = pinCurrentTask(rest, working);
 
   const result: LlmMessage[] = [...systems];
   if (summaryMessage !== null) result.push(summaryMessage);

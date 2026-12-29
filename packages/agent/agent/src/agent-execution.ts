@@ -329,7 +329,7 @@ export async function* runAgentExecution(
   const started = deps.clock.now();
   // Object wrapper instead of a plain string: the verification loop publishes review feedback
   // by reference while the execution context exposes it through a getter below.
-  const feedback = { text: "" };
+  const feedback: { text: string; verificationFailed?: boolean } = { text: "" };
   // Declared outside try: the catch path reports the same observed workload (a failed run
   // still counts the steps and tool calls attempted before the failure).
   let observedSteps = 0;
@@ -409,16 +409,21 @@ export async function* runAgentExecution(
       // Abort parity with direct tools (run rethrows AbortError): a cancelled
       // parent must stop, not read a failure memo and carry on.
       throwIfAborted(spec.signal);
-      for (let i = nestedEvents.length - 1; i >= 0; i -= 1) {
-        const event = nestedEvents[i] as ArenaEvent;
-        if (event.type === "complete" && event.metrics !== null) {
-          tracker.addUsage({ inputTokens: event.metrics.input_tokens, outputTokens: event.metrics.output_tokens });
-          break;
-        }
+      // The terminal complete is the outcome authority; intermediate error events
+      // are retry evidence (a verification loop can fail an attempt and then pass).
+      let terminal: Extract<ArenaEvent, { type: "complete" }> | null = null;
+      let lastError: Extract<ArenaEvent, { type: "error" }> | null = null;
+      for (const event of nestedEvents) {
+        if (event.type === "complete") terminal = event;
+        else if (event.type === "error") lastError = event;
       }
-      const failure = nestedEvents.find((event) => event.type === "error");
-      if (failure !== undefined && failure.type === "error") {
-        return { answer: "", failure: failure.message };
+      if (terminal !== null && terminal.metrics !== null) {
+        tracker.addUsage({ inputTokens: terminal.metrics.input_tokens, outputTokens: terminal.metrics.output_tokens });
+        if (!terminal.metrics.success) {
+          return { answer: "", failure: lastError?.message ?? "delegated run completed unsuccessfully" };
+        }
+      } else if (lastError !== null) {
+        return { answer: "", failure: lastError.message };
       }
       const answer = extractAnswerFromEvents(nestedEvents);
       return answer === "" ? { answer: "(subagent returned no answer)", failure: null } : { answer, failure: null };
@@ -796,7 +801,10 @@ export async function* runAgentExecution(
         pipeline: label,
         workspace: workspaceName,
         metrics: buildMetrics(tracker, {
-          success: true,
+          // A fallback terminal (no driver complete) still reports the harness
+          // verdict: a failed verify/reflect/self_evolve pass must not look like
+          // a successful run just because the driver stream ended cleanly.
+          success: feedback.verificationFailed !== true,
           durationMs: deps.clock.now() - started,
           toolCalls: observedToolCalls,
           steps: observedSteps,

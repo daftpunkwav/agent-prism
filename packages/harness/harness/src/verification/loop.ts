@@ -30,7 +30,7 @@ export interface VerificationLoopDeps {
   tracker?: TokenTracker;
   signal?: AbortSignal;
   /** Mutable feedback bag read by buildSystemUser on the next attempt. */
-  feedback: { text: string };
+  feedback: { text: string; verificationFailed?: boolean };
   pipelineLabel: string;
   workspaceName: string;
   /** Per-level retry cap override (settings knobs); absent levels keep HARNESS_MAX_RETRIES. */
@@ -75,7 +75,9 @@ export async function* runVerificationLoop(
   attempt: DriverAttemptFactory,
 ): AsyncGenerator<ArenaEvent> {
   const maxRetries = deps.maxRetries?.[deps.level] ?? HARNESS_MAX_RETRIES[deps.level] ?? 1;
-  if (deps.level === "bare") {
+  // Only the three verifying levels run a judge; "bare" and any caller that
+  // omitted the typed level pass the driver stream through untouched.
+  if (deps.level !== "verify" && deps.level !== "reflect" && deps.level !== "self_evolve") {
     yield* attempt();
     return;
   }
@@ -86,13 +88,21 @@ export async function* runVerificationLoop(
     if (attempts === 1) deps.feedback.text = "";
     const collected: ArenaEvent[] = [];
     const isLast = attempts >= maxRetries;
+    // The terminal complete is always held back until the verdict is known: it
+    // is the only completion consumers see, and its success must reflect the
+    // judge, not just the driver's own report. Intermediate errors stay evidence.
+    let lastComplete: Extract<ArenaEvent, { type: "complete" }> | null = null;
 
     for await (const event of attempt()) {
       collected.push(event);
-      // An intermediate COMPLETE is terminal-looking and stays suppressed; an
-      // intermediate ERROR is evidence (provider 401, tool crash, timeout) and is
-      // forwarded so the timeline shows why an attempt was retried.
-      if (!isLast && event.type === "complete") continue;
+      // A complete is terminal-looking and stays suppressed until this attempt's
+      // verdict is known; an intermediate ERROR is evidence (provider 401, tool
+      // crash, timeout) and is forwarded so the timeline shows why an attempt was
+      // retried.
+      if (event.type === "complete") {
+        lastComplete = event;
+        continue;
+      }
       yield event;
     }
 
@@ -121,8 +131,19 @@ export async function* runVerificationLoop(
       `[${deps.level}] verify #${attempts}: ${verdict.reason}`,
       verdict.passed,
     );
+    // The fallback terminal (no driver complete) reads this to report the judge
+    // outcome instead of claiming success for an unfinished or failed answer.
+    deps.feedback.verificationFailed = !verdict.passed;
 
-    if (verdict.passed || isLast) break;
+    if (verdict.passed || isLast) {
+      if (lastComplete !== null) {
+        const metrics = lastComplete.metrics;
+        yield metrics === null
+          ? lastComplete
+          : { ...lastComplete, metrics: { ...metrics, success: metrics.success && verdict.passed } };
+      }
+      break;
+    }
 
     if (deps.level === "verify") {
       deps.feedback.text = "";
