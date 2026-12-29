@@ -141,4 +141,32 @@ describe("runChildBridge", () => {
       clearTimeout(timer);
     }
   }, 15_000);
+
+  it("fails a pre-aborted signal immediately without spawning the child", async () => {
+    const controller = new AbortController();
+    controller.abort(new Error("already stopped"));
+    const outcome: ChildBridgeOutcome = await runChildBridge({
+      ...baseOptions(),
+      command: "definitely-not-a-real-binary-xyz",
+      args: [],
+      signal: controller.signal,
+    });
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) {
+      expect(outcome.message).toContain("already stopped");
+      expect(outcome.message).not.toContain("failed to run bootstrap");
+    }
+  });
+
+  it("strips host secrets from the child environment and forces UTF-8 pipes", async () => {
+    const previous = process.env["OPENAI_API_KEY"];
+    process.env["OPENAI_API_KEY"] = "sk-test-secret";
+    try {
+      const outcome = await runChildBridge(baseOptions({ scenario: "env" }));
+      expect(outcome).toEqual({ ok: true, answer: "absent|1|utf-8" });
+    } finally {
+      if (previous === undefined) delete process.env["OPENAI_API_KEY"];
+      else process.env["OPENAI_API_KEY"] = previous;
+    }
+  });
 });

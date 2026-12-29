@@ -199,6 +199,9 @@ def _remote_tools(session: BridgeSession, specs: list[dict[str, Any]]) -> list[A
 
 def main() -> None:
     session = BridgeSession()
+    # Windows consoles default to a legacy code page; the bridge wire is UTF-8.
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+    sys.stdout.reconfigure(encoding="utf-8")
     start_raw = sys.stdin.readline()
     if not start_raw:
         return
@@ -261,7 +264,7 @@ def main() -> None:
     )
     tasks = [
         Task(
-            description="Investigate the workspace and gather what the task needs.",
+            description=f"Investigate the workspace and gather what the task needs. Task: {task_prompt}",
             expected_output="A short brief: relevant files, constraints, and the plan.",
             agent=researcher,
             callback=report(RESEARCHER_NAME),
@@ -273,7 +276,7 @@ def main() -> None:
             callback=report(CODER_NAME),
         ),
         Task(
-            description="Verify the artifacts and produce the final answer.",
+            description=f"Verify the artifacts and produce the final answer. Task: {task_prompt}",
             expected_output="The final answer: what was done, artifact paths, how to run them.",
             agent=reviewer,
             callback=report(REVIEWER_NAME),

@@ -39,7 +39,7 @@ import {
   stepBudgetFor,
   type RunState,
 } from "@agentprism/driver-run-support";
-import { Agent, run } from "@openai/agents";
+import { Agent, Runner } from "@openai/agents";
 import { ArenaModel } from "./arena-model.js";
 import { fromLlmMessages } from "./input-bridge.js";
 import { bindRegistryToolsForAgents } from "./tool-bridge.js";
@@ -162,11 +162,16 @@ export class OpenAIAgentsDriver implements AgentDriver {
       const turnBudget = stepBudgetFor(config.max_steps);
       // Built field-by-field: a conditional spread widens `stream` and loses the
       // overload that returns a StreamedRunResult.
-      const runOptions: { stream: true; maxTurns?: number; signal?: AbortSignal } = { stream: true };
-      // Unlimited budgets omit the cap entirely (Infinity is not a usable bound).
-      if (Number.isFinite(turnBudget)) runOptions.maxTurns = turnBudget;
+      const runOptions: { stream: true; maxTurns?: number | null; signal?: AbortSignal } = { stream: true };
+      // Unlimited budgets pass null: the SDK treats an omitted cap as its default
+      // 10 turns, while null explicitly means no turn limit.
+      runOptions.maxTurns = Number.isFinite(turnBudget) ? turnBudget : null;
       if (context.signal !== undefined) runOptions.signal = context.signal;
-      const stream = await run(agent, fromLlmMessages(buildInitialMessages(system, user, history)), runOptions);
+      // A private Runner with tracing disabled: the SDK's default exporter sends
+      // spans to OpenAI whenever OPENAI_API_KEY is present, even for a column that
+      // targets another provider. Comparison runs must not export their data.
+      const runner = new Runner({ tracingDisabled: true });
+      const stream = await runner.run(agent, fromLlmMessages(buildInitialMessages(system, user, history)), runOptions);
 
       for await (const event of stream) {
         for (const queued of extra.splice(0)) yield queued;

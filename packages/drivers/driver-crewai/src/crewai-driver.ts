@@ -189,12 +189,15 @@ async function* runWorker(
     else yield item;
   }
   if (followUp === null) return { text: response.content, usedTools: true };
+  // The follow-up batch's prior calls include the first response and its tool
+  // results (not the follow-up's own calls); refresh before pushing it.
+  const followUpPriorToolNames = collectPriorToolNames(messages);
   messages.push(followUp);
   // A follow-up that wants more tools must have them executed here: pushing an
   // assistant message with tool calls but no tool results makes the transcript
   // invalid and the next LLM call fails with a provider 400.
   if ((followUp.toolCalls ?? []).length > 0) {
-    for await (const item of executeToolCalls(context, followUp, question, priorToolNames, stats)) {
+    for await (const item of executeToolCalls(context, followUp, question, followUpPriorToolNames, stats)) {
       if (isToolMessage(item)) messages.push(item);
       else yield item;
     }
@@ -366,6 +369,9 @@ export class CrewAIDriver implements AgentDriver {
             if (stats.turns < maxSteps) {
               yield* runWorker(context, messages, stats, retrieveSnippets, toolDefinitions, question, maxSteps, roleInstruction(reviewer, MANAGER_DONE_TASK, CREW_VERIFY_EXPECTED));
             }
+            // The reviewer already ran as the closing pass; the post-loop
+            // fallback must not run it a second time.
+            lastRole = "reviewer";
             break;
           }
           if (stats.turns < maxSteps) {
