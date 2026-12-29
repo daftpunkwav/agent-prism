@@ -11,6 +11,7 @@ export * from "./errors.js";
 export * from "./arena-service.js";
 export * from "./arena-logs-service.js";
 export * from "./matrix-service.js";
+export * from "./selection-service.js";
 export * from "./provider-service.js";
 export * from "./workspace-service.js";
 export * from "./projects/project-store.js";

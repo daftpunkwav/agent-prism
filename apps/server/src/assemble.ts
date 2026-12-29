@@ -19,10 +19,11 @@ import {
   MatrixService,
   ProjectStore,
   ProviderService,
+  SelectionService,
   ThreadService,
   WorkspaceFileService,
 } from "@agentprism/application";
-import { buildComparisonReport, extractNarrativeText, judgeAnswers, judgeAnswersAsync, type ReportDeps } from "@agentprism/evaluation";
+import { buildComparisonReport, extractNarrativeText, judgeAnswers, judgeAnswersAsync, selectionScorer, type ReportDeps } from "@agentprism/evaluation";
 import { listCustomDimensionRows, registerCustomDimensions } from "@agentprism/arena-dimensions";
 import { memoryTopNDimension } from "@agentprism/memory-top-n";
 import { summaryBudgetDimension } from "@agentprism/summary-budget";
@@ -251,7 +252,7 @@ export async function assemble(): Promise<RuntimeComponents> {
         input.configs,
         input.eventsByPipeline,
         input.metricsByPipeline,
-        { signal: input.signal },
+        { signal: input.signal, narrative: input.request.narrative !== false },
       ),
   };
 
@@ -622,6 +623,15 @@ export async function assemble(): Promise<RuntimeComponents> {
   const arena = new ArenaService({ router, runnerFactory, answerJudge, sessions });
   const arenaLogs = new ArenaLogsService({ workspaceRegistry });
   const matrix = new MatrixService({ arena, now: () => clock.now() });
+  // Business-fit selection: evaluate whole candidate configs per business scenario
+  // and rank them by quality/cost/latency/reliability under hard constraints.
+  const selection = new SelectionService({
+    arena,
+    scorer: selectionScorer,
+    answerJudge,
+    now: () => clock.now(),
+    idGenerator,
+  });
   // Durable agent threads (fork/resume): transcript + workspace survive restarts.
   const threads = new ThreadService({
     threads: new FileThreadStore({
@@ -660,6 +670,7 @@ export async function assemble(): Promise<RuntimeComponents> {
     arena,
     arenaLogs,
     matrix,
+    selection,
     providers,
     workspaces,
     projects,
