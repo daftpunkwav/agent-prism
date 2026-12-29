@@ -16,6 +16,8 @@
  * provider (runs spend real model calls).
  */
 
+import { postSseJson } from "./lib/sse-json-events.mjs";
+
 const DEFAULT_BASE = process.env["ARENA_BASE"] ?? "http://localhost:8281";
 
 function argValue(name, fallback) {
@@ -77,43 +79,23 @@ async function main() {
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   let report = null;
   try {
-    const res = await fetch(`${base}/api/arena/selection/run`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
-      body: JSON.stringify(spec),
+    await postSseJson({
+      url: `${base}/api/arena/selection/run`,
+      body: spec,
+      label: "selection",
       signal: controller.signal,
-    });
-    if (!res.ok || !res.body) {
-      const text = await res.text();
-      throw new Error(`selection failed: HTTP ${res.status}: ${text.slice(0, 300)}`);
-    }
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const blocks = buffer.split("\n\n");
-      buffer = blocks.pop() ?? "";
-      for (const block of blocks) {
-        for (const line of block.split("\n")) {
-          if (!line.startsWith("data:")) continue;
-          const payload = line.slice(5).trim();
-          if (payload === "" || payload === "[DONE]") continue;
-          const item = JSON.parse(payload);
-          if (item.type === "selection_progress") {
-            process.stdout.write(
-              `[${item.status}] ${item.task_id} trial ${item.trial}${item.error ? ` (${item.error})` : ""}\n`,
-            );
-          } else if (item.type === "selection_report") {
-            report = item.report;
-          } else if (item.type === "error") {
-            throw new Error(item.message ?? "selection stream error");
-          }
+      onEvent: (item) => {
+        if (item.type === "selection_progress") {
+          process.stdout.write(
+            `[${item.status}] ${item.task_id} trial ${item.trial}${item.error ? ` (${item.error})` : ""}\n`,
+          );
+        } else if (item.type === "selection_report") {
+          report = item.report;
+        } else if (item.type === "error") {
+          throw new Error(item.message ?? "selection stream error");
         }
-      }
-    }
+      },
+    });
   } finally {
     clearTimeout(timer);
   }
