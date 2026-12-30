@@ -9,6 +9,7 @@
 
 import { describe, expect, it } from "vitest";
 import type { LlmAdapter, LlmCallOptions, LlmMessage, LlmStreamPart } from "@agentprism/contracts";
+import { createContextAnalytics } from "@agentprism/harness";
 import type { ModelRequest } from "@openai/agents";
 import { ArenaModel, toOutputItems, toSdkUsage } from "../src/arena-model.js";
 
@@ -76,6 +77,34 @@ describe("ArenaModel.getResponse", () => {
       jsonSchema: { type: "object" },
     });
   });
+
+  it("runs the shared context pipeline before invoking the LLM", async () => {
+    const llm = new StubLlm([{ text: "ok" }]);
+    const model = new ArenaModel(llm, () => undefined, {}, {
+      strategy: "sliding",
+      options: { windowSize: 2 },
+    });
+    await model.getResponse(
+      request({
+        systemInstructions: "system prompt",
+        input: [
+          { role: "user", content: "first question" },
+          { role: "assistant", content: "first answer" },
+          { role: "user", content: "second question" },
+          { role: "assistant", content: "second answer" },
+          { role: "user", content: "latest question" },
+        ] as ModelRequest["input"],
+      }),
+    );
+    const sent = llm.calls[0]?.messages ?? [];
+    // The pipeline keeps the system message first and may append the task anchor.
+    expect(sent[0]?.role).toBe("system");
+    expect(sent[0]?.content).toContain("system prompt");
+    // Sliding window keeps the system message plus the newest two turns only.
+    expect(sent.length).toBeLessThan(6);
+    expect(sent.some((message) => message.content.includes("latest question"))).toBe(true);
+    expect(sent.some((message) => message.content.includes("first question"))).toBe(false);
+  });
 });
 
 describe("ArenaModel.getStreamedResponse", () => {
@@ -109,6 +138,37 @@ describe("ArenaModel.getStreamedResponse", () => {
     // model never re-applies SDK-side settings.
     expect(llm.calls[0]?.options?.responseFormat).toBeUndefined();
     expect(llm.calls[0]?.options?.tools).toBeUndefined();
+  });
+
+  it("retrieves snippets and records analytics through the shared context pipeline", async () => {
+    const llm = new StubLlm([{ text: "ok" }]);
+    const analytics = createContextAnalytics();
+    const queries: string[] = [];
+    const model = new ArenaModel(llm, () => undefined, {}, {
+      strategy: "vector",
+      options: {
+        analytics,
+        retrieveSnippets: (query) => {
+          queries.push(query);
+          return "refund policy snippet";
+        },
+      },
+    });
+    for await (const _event of model.getStreamedResponse(
+      request({
+        systemInstructions: "system prompt",
+        input: [{ role: "user", content: "What is the refund policy?" }] as ModelRequest["input"],
+      }),
+    )) {
+      // drain
+    }
+    expect(queries).toEqual(["What is the refund policy?"]);
+    const last = llm.calls[0]?.messages.at(-1);
+    expect(last?.role).toBe("user");
+    expect(last?.content).toContain("refund policy snippet");
+    expect(analytics.usage.size).toBe(1);
+    const rows = analytics.effectiveness.effectiveness();
+    expect(rows.find((row) => row.strategy === "vector")?.applications).toBe(1);
   });
 });
 

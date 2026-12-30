@@ -5,6 +5,7 @@
  *
  * Responsibilities:
  * - Run the framework's Runner with an Arena-backed Model and function tools
+ * - Apply the shared context pipeline on every model call through ArenaModel
  * - Keep step/turn accounting and stream text/thinking onto ArenaEvents
  * - Map the SDK's run-item stream onto action/observation events
  * - Translate the SDK's silent cancellation into the shared AbortError
@@ -26,6 +27,7 @@ import {
 import {
   buildInitialMessages,
   buildSystemUser,
+  createColumnSnippetRetriever,
   recordAdapterUsage,
   type AgentExecutionContext,
 } from "@agentprism/harness";
@@ -40,7 +42,7 @@ import {
   type RunState,
 } from "@agentprism/driver-run-support";
 import { Agent, Runner } from "@openai/agents";
-import { ArenaModel } from "./arena-model.js";
+import { ArenaModel, type ArenaModelContextPolicy } from "./arena-model.js";
 import { fromLlmMessages } from "./input-bridge.js";
 import { bindRegistryToolsForAgents } from "./tool-bridge.js";
 
@@ -75,6 +77,7 @@ export class OpenAIAgentsDriver implements AgentDriver {
     const { system, user } = buildSystemUser(context);
     tracker.seedPrompt(system, user);
     yield tokenUpdateEvent({ pipeline: label, token_stats: tracker.asDict(), workspace: state.workspaceName });
+    const retrieveSnippets = createColumnSnippetRetriever(context.rag, context.workspace);
 
     const historyCount = history.length;
     yield eventOf({
@@ -103,6 +106,14 @@ export class OpenAIAgentsDriver implements AgentDriver {
     try {
       const definitions = tools.registry.listDefinitions();
       const byName = new Map(definitions.map((definition) => [definition.name, definition]));
+      const contextPolicy: ArenaModelContextPolicy = {
+        strategy: config.context,
+        options: {
+          retrieveSnippets,
+          ...(context.contextAnalytics !== undefined ? { analytics: context.contextAnalytics } : {}),
+          ...context.contextTuning,
+        },
+      };
       const model = new ArenaModel(
         context.llm,
         (name) => byName.get(name),
@@ -142,7 +153,9 @@ export class OpenAIAgentsDriver implements AgentDriver {
           );
         },
         onUsage: (usage) => recordAdapterUsage(usage, tracker),
-      });
+        },
+        contextPolicy,
+      );
 
       const agent = new Agent({
         name: agentName(label),
