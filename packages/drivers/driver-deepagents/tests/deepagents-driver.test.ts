@@ -14,6 +14,7 @@ import { describe, expect, it } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { BaseChatModelCallOptions, BindToolsInput } from "@langchain/core/language_models/chat_models";
 import { BaseChatModel } from "@langchain/core/language_models/chat_models";
 import type { BaseMessage } from "@langchain/core/messages";
 import { AIMessage, AIMessageChunk, ToolMessage } from "@langchain/core/messages";
@@ -94,10 +95,13 @@ class ScriptedTurnsChatModel extends BaseChatModel {
   }
 
   /** The deep-agent middleware binds tools; record names and identity-bind for the script. */
-  override bindTools(tools?: readonly { name?: unknown }[]): Runnable {
+  override bindTools(tools: BindToolsInput[], _kwargs?: Partial<BaseChatModelCallOptions>): Runnable {
     this.boundTools.push(
-      (tools ?? [])
-        .map((entry) => (typeof entry.name === "string" ? entry.name : ""))
+      tools
+        .map((entry) => {
+          const name = (entry as unknown as { name?: unknown }).name;
+          return typeof name === "string" ? name : "";
+        })
         .filter((name) => name !== ""),
     );
     return this;
