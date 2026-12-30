@@ -65,7 +65,6 @@ import {
   type McpServerConfig,
   type McpTransport,
 } from "@agentprism/tool-mcp";
-import { selectToolNames } from "@agentprism/tool-registry";
 import { resolveRunWorkspace } from "./run-workspace.js";
 import { buildToolAccess, type AgentToolTuning, type RalphSpawn, type ScatterSpawn, type SubagentSpawn } from "./tool-access.js";
 
@@ -363,6 +362,11 @@ export async function* runAgentExecution(
     // files appear only when the agent itself calls the plan/goal tools.
     // Delegation: the child shares the workspace (files stay visible to the parent).
     // (subagentDepth is hoisted above the try so the catch path shares it.)
+    // Effective tool names of the parent after every policy was applied (toolset
+    // or explicit allowlist, skill policy, in-process MCP joins). Snapshotted
+    // before remote MCP servers attach so delegated runs inherit exactly the
+    // parent's capability set -- and never top-level-only server processes.
+    let inheritedParentTools: readonly string[] = [];
     /**
      * Runs one delegated turn sharing this workspace: spawn uses blank
      * history, fork inherits the parent transcript plus the subtask as a new
@@ -386,7 +390,10 @@ export async function* runAgentExecution(
       excludeTools: readonly string[],
       inheritedHistory: ChatMessage[] = [],
     ): Promise<{ answer: string; failure: string | null }> => {
-      const nestedToolNames = (spec.toolNames ?? selectToolNames(spec.config.toolset)).filter(
+      // Derive the nested set from the parent's policy-applied effective set, not
+      // from the raw toolset/allowlist pre-image: otherwise skill_policy=off and
+      // the policy-selected MCP servers would be lost in the child.
+      const nestedToolNames = inheritedParentTools.filter(
         (name) => !excludeTools.includes(name),
       );
       const nestedEvents: ArenaEvent[] = [];
@@ -605,6 +612,9 @@ export async function* runAgentExecution(
         return feedback.text;
       },
     };
+    // Freeze the parent's effective set before the top-level-only remote MCP
+    // servers can join the live names Set (agent-execution below).
+    inheritedParentTools = [...context.tools.names];
     // External MCP servers attach top-level only (nested runs inherit files,
     // not server processes); explicit toolNames overrides stay authoritative;
     // read_only columns never gain remote tools (their mutation surface is

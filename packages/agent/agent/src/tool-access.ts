@@ -55,7 +55,7 @@ import {
   SUBAGENT_TOOL_NAME,
 } from "@agentprism/tool-builtins";
 import { mcpToolsForPolicy, MCP_FETCH_TIMEOUT_MS, registerMcpTools } from "@agentprism/tool-mcp";
-import { selectToolNames } from "@agentprism/tool-registry";
+import { MapToolRegistry, selectToolNames } from "@agentprism/tool-registry";
 
 /**
  * Runs one nested turn and resolves its final answer text (never throws: failures become text).
@@ -371,39 +371,59 @@ export function buildToolAccess(input: ToolAccessInput): ToolAccess {
   // One repeat tracker per column execution (shared by direct and LC-bridged
   // calls through this access; nested runs build their own access).
   const repeats = new RepeatTracker();
+  // MCP tools the policy and toolset allow at all: filesystem servers join every
+  // toolset, the fetch server only full.
+  const allowedMcpForToolset = mcpToolsForPolicy(mcpPolicy).filter((name) => {
+    if (name === "mcp__fetch_url") return toolset === "full";
+    return true;
+  });
   const names = new Set(
     toolNames !== undefined
-      ? full.listDefinitions().map((d) => d.name).filter((name) => toolNames.includes(name))
+      // Explicit allowlists may name policy-allowed MCP tools too (nested runs
+      // inherit their parent's effective set, which includes them); names the
+      // policy or toolset does not allow stay dropped.
+      ? [...full.listDefinitions().map((d) => d.name), ...allowedMcpForToolset].filter((name) => toolNames.includes(name))
       : selectToolNames(toolset),
   );
   // Skill policy off removes the skill tool so the model cannot load runbooks;
   // preloaded keeps the tool (workspace overrides may still matter) but the
   // prompt already carries the bundled bodies (see skillPreloadBlock below).
-  if (toolNames === undefined && skillPolicy === "off") {
+  // This is a policy, not a toolset default: an explicit allowlist (builder
+  // compositions, nested runs inheriting the parent's effective set) never
+  // re-enables a disabled capability.
+  if (skillPolicy === "off") {
     names.delete("skill");
   }
   const registry = full.select([...names]);
   // MCP attachment: filesystem servers join every toolset; the fetch server only
   // joins full (mirrors web_fetch/web_search staying out of edit_run/read_only).
-  // Explicit toolNames overrides (builder sessions) stay authoritative: MCP joins
-  // only the toolset-derived path so an operator allowlist is never broadened.
-  if (toolNames === undefined) {
-    const wanted = mcpToolsForPolicy(mcpPolicy).filter((name) => {
-      if (name === "mcp__fetch_url") return toolset === "full";
-      return true;
+  // An explicit toolNames allowlist (builder sessions, nested runs that
+  // inherited their parent's effective set) registers only MCP names already in
+  // that allowlist: policy can never broaden an allowlist, while a nested run
+  // keeps the in-process MCP servers its parent actually had.
+  const allowedMcp =
+    toolNames === undefined
+      ? allowedMcpForToolset
+      : allowedMcpForToolset.filter((name) => names.has(name));
+  if (allowedMcp.length > 0) {
+    const fetchTimeoutMs = tuning.mcpFetchTimeoutMs ?? MCP_FETCH_TIMEOUT_MS;
+    const allowLoopback = tuning.modelFetchAllowLoopback === true;
+    // timeoutMs is the fetch tool's declared budget as well as the host fetch
+    // budget: the registry arms its deadline from the declaration, so the
+    // operator's MCP_FETCH_TIMEOUT_MS must reach both (otherwise fetches are
+    // silently clamped to the module default).
+    // Stage the policy's servers separately and copy only the allowed
+    // definitions into this execution's registry, so drivers (which bind every
+    // registered definition) never see an unauthorized MCP tool.
+    const staging = new MapToolRegistry();
+    registerMcpTools(staging, mcpPolicy, {
+      fetchUrl: (url, signal) => safeFetchUrl(url, signal, fetchTimeoutMs, allowLoopback),
+      timeoutMs: fetchTimeoutMs,
     });
-    if (wanted.length > 0) {
-      const fetchTimeoutMs = tuning.mcpFetchTimeoutMs ?? MCP_FETCH_TIMEOUT_MS;
-      const allowLoopback = tuning.modelFetchAllowLoopback === true;
-      // timeoutMs is the fetch tool's declared budget as well as the host fetch
-      // budget: the registry arms its deadline from the declaration, so the
-      // operator's MCP_FETCH_TIMEOUT_MS must reach both (otherwise fetches are
-      // silently clamped to the module default).
-      for (const name of registerMcpTools(registry, mcpPolicy, {
-        fetchUrl: (url, signal) => safeFetchUrl(url, signal, fetchTimeoutMs, allowLoopback),
-        timeoutMs: fetchTimeoutMs,
-      })) {
-        if (wanted.includes(name)) names.add(name);
+    for (const definition of staging.listDefinitions()) {
+      if (allowedMcp.includes(definition.name)) {
+        registry.register(definition);
+        names.add(definition.name);
       }
     }
   }
