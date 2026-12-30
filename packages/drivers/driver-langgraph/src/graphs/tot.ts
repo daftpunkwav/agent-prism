@@ -37,6 +37,10 @@ async function totBranchNode(
   index: number,
   width: number,
 ): Promise<Partial<AgentStateType>> {
+  if (stepBudgetExhausted(state)) {
+    deps.onStepBudgetExhausted?.();
+    return {};
+  }
   const response = await streamToAiMessage(
     deps.model,
     llmMessages(state, deps, [new SystemMessage(totBranchPrompt(index, width))]),
@@ -51,6 +55,10 @@ async function totScoreNode(
   index: number,
   width: number,
 ): Promise<Partial<AgentStateType>> {
+  if (stepBudgetExhausted(state)) {
+    deps.onStepBudgetExhausted?.();
+    return {};
+  }
   const messages = state.messages ?? [];
   const plan = textFromContent(messages[messages.length - 1]?.content);
   const response = await streamToAiMessage(
@@ -89,6 +97,10 @@ function totSelectNode(width: number) {
 }
 
 async function totActNode(state: AgentStateType, deps: ReasoningGraphDeps): Promise<Partial<AgentStateType>> {
+  if (stepBudgetExhausted(state)) {
+    deps.onStepBudgetExhausted?.();
+    return {};
+  }
   const response = await streamToAiMessage(
     bindToolsSafe(deps.model, deps.lcTools),
     llmMessages(state, deps),
@@ -97,10 +109,15 @@ async function totActNode(state: AgentStateType, deps: ReasoningGraphDeps): Prom
   return { messages: [response], step_count: (state.step_count ?? 0) + 1 };
 }
 
-function totShouldContinue(state: AgentStateType): "execute" | typeof END {
-  if (stepBudgetExhausted(state)) return END;
+function totShouldContinue(state: AgentStateType, deps: ReasoningGraphDeps): "execute" | typeof END {
   const messages = state.messages ?? [];
-  if (hasToolCalls(messages[messages.length - 1])) return "execute";
+  if (hasToolCalls(messages[messages.length - 1])) {
+    if (stepBudgetExhausted(state)) {
+      deps.onStepBudgetExhausted?.();
+      return END;
+    }
+    return "execute";
+  }
   return END;
 }
 
@@ -138,7 +155,7 @@ export function buildTotGraph(deps: ReasoningGraphDeps, width: number = totWidth
     .addNode("execute", (state: AgentStateType) => reactToolNode(state, deps))
     .addEdge(previous as never, "select")
     .addEdge("select", "act")
-    .addConditionalEdges("act", (state: AgentStateType) => totShouldContinue(state), {
+    .addConditionalEdges("act", (state: AgentStateType) => totShouldContinue(state, deps), {
       execute: "execute",
       [END]: END,
     })

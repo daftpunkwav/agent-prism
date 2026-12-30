@@ -18,7 +18,7 @@ import {
   buildSystemUser,
   type AgentExecutionContext,
 } from "@agentprism/harness";
-import { createRunState, emitStreamEvent, emitToolOutcomeEvents, eventOf, finishEvent, modelOutputText, recursionLimitFor, formatCapabilityPluginIds, normalizeActionArgs, selfConsistencyAttempts } from "@agentprism/driver-run-support";
+import { createRunState, emitStreamEvent, emitToolOutcomeEvents, eventOf, finishEvent, modelOutputText, recursionLimitFor, formatCapabilityPluginIds, normalizeActionArgs, selfConsistencyAttempts, StepBudgetExhaustedError } from "@agentprism/driver-run-support";
 import { bindRegistryTools, requireChatModel, toLcMessages } from "@agentprism/driver-langchain";
 import { buildReasoningGraph } from "./reasoning-graphs.js";
 import { runSelfConsistencyLoop } from "./self-consistency.js";
@@ -154,6 +154,7 @@ export class LangGraphDriver implements AgentDriver {
 
     try {
       const extra: ArenaEvent[] = [];
+      let budgetExhausted = false;
       const closeStreamingThought = () => {
         if (state.streamingStep !== null) {
           extra.push(
@@ -213,6 +214,9 @@ export class LangGraphDriver implements AgentDriver {
         contextAnalytics: context.contextAnalytics,
         harness: config.harness,
         signal: context.signal,
+        onStepBudgetExhausted: () => {
+          budgetExhausted = true;
+        },
         onToolExecuted: recordTool,
         onToolStart: handleToolStart,
       };
@@ -234,17 +238,39 @@ export class LangGraphDriver implements AgentDriver {
           recursionLimit: recursionLimitFor(config.max_steps),
           signal: context.signal,
         });
+        let anyAttemptBudgetExhausted = false;
         yield* runSelfConsistencyLoop({
           attempts: selfConsistencyAttempts(),
-          attemptStream: () =>
-            drainGraphStream(
+          attemptStream: () => {
+            budgetExhausted = false;
+            const inner = drainGraphStream(
               compiled.streamEvents(freshInitialState(), { version: "v2" })[Symbol.asyncIterator](),
               state,
               extra,
               aborted,
-            ),
+            );
+            return (async function* (): AsyncGenerator<ArenaEvent> {
+              try {
+                yield* inner;
+              } finally {
+                if (budgetExhausted) anyAttemptBudgetExhausted = true;
+              }
+            })();
+          },
           fields: { label, workspace: state.workspaceName, step: () => state.step },
         });
+        if (anyAttemptBudgetExhausted) {
+          yield arenaErrorEvent({
+            pipeline: label,
+            workspace: state.workspaceName,
+            message: new StepBudgetExhaustedError(config.max_steps).message,
+            turn: context.turn,
+            timestamp: context.clock.now(),
+            agentId: context.identity.agentId,
+          });
+          yield finishEvent(state, false);
+          return;
+        }
         yield finishEvent(state, true);
         return;
       }
@@ -267,6 +293,18 @@ export class LangGraphDriver implements AgentDriver {
         aborted,
       );
 
+      if (budgetExhausted) {
+        yield arenaErrorEvent({
+          pipeline: label,
+          workspace: state.workspaceName,
+          message: new StepBudgetExhaustedError(config.max_steps).message,
+          turn: context.turn,
+          timestamp: context.clock.now(),
+          agentId: context.identity.agentId,
+        });
+        yield finishEvent(state, false);
+        return;
+      }
       yield finishEvent(state, true);
     } catch (error) {
       // Cancellation is not a column failure: the abort error leaves untouched,

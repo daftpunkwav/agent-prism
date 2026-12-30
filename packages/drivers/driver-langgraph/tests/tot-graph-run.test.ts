@@ -136,9 +136,9 @@ describe("buildTotGraph execution", () => {
   it("stops cleanly when branching exhausts the step budget", async () => {
     const model = new ScriptedChatModel([new AIMessage("Plan A"), new AIMessage("SCORE: 5")]);
     const graph = buildTotGraph(deps(model, toolAccess()), 3).compile();
-    // The branch/score chain is fixed at build time (not budget-gated); only
-    // the act routing checks max_steps. Width 3 = six calls plus the act call.
+    // Every branch/score/act node checks the budget before calling the model:
+    // branch 1 and score 1 consume the two allowed calls, the rest are skipped.
     const final = await graph.invoke({ messages: [new HumanMessage("q")], max_steps: 2 });
-    expect(final.step_count).toBe(7);
+    expect(final.step_count).toBe(2);
   });
 });
