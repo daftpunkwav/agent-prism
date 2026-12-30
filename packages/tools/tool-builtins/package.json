@@ -21,7 +21,8 @@
     "@agentprism/contracts": "workspace:*",
     "@agentprism/environment": "workspace:*",
     "@agentprism/tool-registry": "workspace:*",
-    "@agentprism/tool-symbols": "workspace:*"
+    "@agentprism/tool-symbols": "workspace:*",
+    "undici": "^8.14.1"
   },
   "devDependencies": {
     "@types/node": "^24"

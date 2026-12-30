@@ -72,6 +72,28 @@ describe("JsonlSessionStore log replay", () => {
     }
   });
 
+  it("treats legacy create lines as unowned and keeps scopes separate", async () => {
+    const { store, cleanup } = backendWithLog([
+      createOp("legacy"),
+      createOp("owned", { owner: "ws-a" }),
+      createOp("malformed", { owner: 7 }),
+    ]);
+    try {
+      const target = store();
+      await target.list({});
+      // Legacy lines without an owner load as "" (never matching an execution
+      // scope); a non-string owner marks the line corrupt and skips it.
+      expect((await target.get("legacy"))?.owner).toBe("");
+      expect((await target.get("owned"))?.owner).toBe("ws-a");
+      expect(await target.get("malformed")).toBeNull();
+      expect(target.corruptLines()).toBe(1);
+      expect((await target.list({ owner: "" })).map((entry) => entry.id)).toEqual(["legacy"]);
+      expect((await target.list({ owner: "ws-a" })).map((entry) => entry.id)).toEqual(["owned"]);
+    } finally {
+      cleanup();
+    }
+  });
+
   it("keeps identical seq-less entries when the log is the only source", async () => {
     const { store, cleanup } = backendWithLog([
       createOp("s-1"),

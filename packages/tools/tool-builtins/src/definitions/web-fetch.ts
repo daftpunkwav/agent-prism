@@ -12,7 +12,7 @@
 import type { ToolArgs, ToolDefinition, ToolExecutionResult, ToolWorkspace } from "@agentprism/contracts";
 import { UrlValidationError } from "@agentprism/contracts";
 import { MAX_OUTPUT, readInt } from "./caps.js";
-import { toolTuningValue } from "../tuning.js";
+import { toolTuningFlag, toolTuningValue } from "../tuning.js";
 import { safeFetchText } from "./safe-fetch.js";
 import { boundText } from "./spill.js";
 
@@ -164,8 +164,10 @@ async function executeWebFetch(
   try {
     // Guarded fetch: SSRF validation, DNS-resolution re-validation, manual
     // redirects with per-hop re-validation, and a bounded streaming read.
+    // Loopback targets stay denied unless the operator opted the model fetch in.
     const { response, text: raw } = await safeFetchText(url, {
       signal: linked,
+      policy: { allowLoopback: toolTuningFlag("modelFetchAllowLoopback", false) },
       headers: {
         "User-Agent": "AgentPrism-WebFetch/0.1",
         Accept: "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5",

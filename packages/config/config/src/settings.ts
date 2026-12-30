@@ -57,6 +57,8 @@ export interface Settings {
   webSearchTimeoutMs: number;
   mcpRequestTimeoutMs: number;
   mcpFetchTimeoutMs: number;
+  /** True only when MODEL_FETCH_ALLOW_LOOPBACK is exactly "1" (default deny). */
+  modelFetchAllowLoopback: boolean;
   toolSubagentMaxSteps: number;
   toolRalphMaxRounds: number;
   agentMaxDelegationDepth: number;
@@ -232,6 +234,9 @@ export function loadSettings(env: NodeJS.ProcessEnv = process.env, envFile: stri
     // MCP_FETCH_TIMEOUT_MS is the runtime knob for the fetch MCP tool call.
     mcpRequestTimeoutMs: readInt(source, "MCP_REQUEST_TIMEOUT_MS", 30_000, { min: 1_000, max: 600_000 }),
     mcpFetchTimeoutMs: readInt(source, "MCP_FETCH_TIMEOUT_MS", 15_000, { min: 1_000, max: 300_000 }),
+    // Model-controlled fetches (web_fetch and mcp__fetch_url) deny loopback by
+    // default; only an explicit operator opt-in opens it.
+    modelFetchAllowLoopback: readString(source, "MODEL_FETCH_ALLOW_LOOPBACK", "") === "1",
     toolSubagentMaxSteps: readInt(source, "TOOL_SUBAGENT_MAX_STEPS", 10, { min: 1, max: 40 }),
     toolRalphMaxRounds: readInt(source, "TOOL_RALPH_MAX_ROUNDS", 8, { min: 1, max: 64 }),
     agentMaxDelegationDepth: readInt(source, "AGENT_MAX_DELEGATION_DEPTH", 1, { min: 1, max: 3 }),

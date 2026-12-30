@@ -160,6 +160,7 @@ describe("loadSettings parsing and range checks", () => {
         WEB_SEARCH_TIMEOUT_MS: "20000",
         MCP_REQUEST_TIMEOUT_MS: "45000",
         MCP_FETCH_TIMEOUT_MS: "20000",
+        MODEL_FETCH_ALLOW_LOOPBACK: "1",
         TOOL_SUBAGENT_MAX_STEPS: "20",
         TOOL_RALPH_MAX_ROUNDS: "12",
         AGENT_MAX_DELEGATION_DEPTH: "2",
@@ -174,6 +175,10 @@ describe("loadSettings parsing and range checks", () => {
     expect(tuned.webSearchTimeoutMs).toBe(20_000);
     expect(tuned.mcpRequestTimeoutMs).toBe(45_000);
     expect(tuned.mcpFetchTimeoutMs).toBe(20_000);
+    expect(tuned.modelFetchAllowLoopback).toBe(true);
+    // Fail-closed default: anything other than the explicit "1" keeps loopback denied.
+    expect(loadSettings({}, MISSING_ENV).modelFetchAllowLoopback).toBe(false);
+    expect(loadSettings({ MODEL_FETCH_ALLOW_LOOPBACK: "true" }, MISSING_ENV).modelFetchAllowLoopback).toBe(false);
     expect(tuned.toolSubagentMaxSteps).toBe(20);
     expect(tuned.toolRalphMaxRounds).toBe(12);
     expect(tuned.agentMaxDelegationDepth).toBe(2);

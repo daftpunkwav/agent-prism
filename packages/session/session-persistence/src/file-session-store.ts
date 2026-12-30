@@ -14,6 +14,7 @@
 
 import { z } from "zod";
 import {
+  MAX_SESSION_OWNER_CHARS,
   SESSION_ENTRY_KINDS,
   SESSION_KINDS,
   SESSION_STATUSES,
@@ -54,6 +55,9 @@ const SessionRecordSchema = z.object({
   summary: z.string().max(MAX_SUMMARY_CHARS).nullable(),
   metadata: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])),
   entryCount: z.number().int().min(0),
+  // Legacy snapshots predate ownership; they load as "" and stay invisible to
+  // execution-scoped tool reads (operator views list every scope).
+  owner: z.string().max(MAX_SESSION_OWNER_CHARS).default(""),
 });
 
 const SessionEntrySchema = z.object({
@@ -146,8 +150,10 @@ export class FileSessionStore implements SessionStore {
       throw new SessionValidationError(`store holds the cap of ${MAX_SESSIONS_PER_STORE} sessions`);
     }
     const now = this.clock.now();
+    const id = this.idGenerator.next();
+    const owner = (input.owner ?? "").trim();
     const record: SessionRecord = {
-      id: this.idGenerator.next(),
+      id,
       kind: input.kind,
       title: title.slice(0, MAX_SESSION_TITLE_CHARS),
       status: "active",
@@ -156,6 +162,9 @@ export class FileSessionStore implements SessionStore {
       summary: null,
       metadata: { ...(input.metadata ?? {}) },
       entryCount: 0,
+      // An omitted owner stamps the new id: only the execution that created the
+      // row can know that scope, so the row never leaks to another execution.
+      owner: (owner === "" ? id : owner).slice(0, MAX_SESSION_OWNER_CHARS),
     };
     this.records.set(record.id, record);
     this.entries.set(record.id, []);
@@ -251,7 +260,7 @@ export class FileSessionStore implements SessionStore {
     const limit = filter.limit ?? MAX_SESSIONS_PER_STORE;
     // Reverse insertion order first: the stable sort keeps newest-inserted first on timestamp ties.
     return [...this.records.values()].reverse()
-      .filter((r) => (filter.kind === undefined || r.kind === filter.kind) && (filter.status === undefined || r.status === filter.status))
+      .filter((r) => (filter.kind === undefined || r.kind === filter.kind) && (filter.status === undefined || r.status === filter.status) && (filter.owner === undefined || r.owner === filter.owner))
       .sort((a, b) => b.createdAt - a.createdAt)
       .slice(0, Math.max(0, limit))
       .map((r) => ({ ...r }));

@@ -142,6 +142,27 @@ describe("SessionStore lifecycle", () => {
     expect(await store.list({ limit: 0 })).toHaveLength(0);
   });
 
+  it("stamps ownership scopes and filters listings by owner", async () => {
+    const store = testStore();
+    const scoped = await store.create({ kind: "agent", title: "a", owner: "ws-a" });
+    const other = await store.create({ kind: "agent", title: "b", owner: "ws-b" });
+    const self = await store.create({ kind: "agent", title: "self" });
+    expect(scoped.owner).toBe("ws-a");
+    expect(other.owner).toBe("ws-b");
+    // An omitted owner stamps the new id, so the row never matches another scope.
+    expect(self.owner).toBe(self.id);
+    expect((await store.list()).map((record) => record.id)).toEqual([self.id, other.id, scoped.id]);
+    expect((await store.list({ owner: "ws-a" })).map((record) => record.id)).toEqual([scoped.id]);
+    expect((await store.list({ owner: self.id })).map((record) => record.id)).toEqual([self.id]);
+    expect(await store.list({ owner: "ws-missing" })).toEqual([]);
+    expect((await store.list({ owner: "ws-b", kind: "agent" })).map((record) => record.id)).toEqual([other.id]);
+    // Ownership is immutable across lifecycle transitions and appends.
+    const done = await store.complete(scoped.id, {});
+    await store.appendEntry(scoped.id, { kind: "note", content: "x" });
+    expect(done.owner).toBe("ws-a");
+    expect((await store.get(scoped.id))?.owner).toBe("ws-a");
+  });
+
   it("cancels by requester with default reason", async () => {
     const store = testStore();
     const created = await store.create({ kind: "arena", title: "bash" });

@@ -176,7 +176,9 @@ export class ThreadService {
     const ledger = sessions === undefined
       ? null
       : await this.safeLedger("create", () =>
-        sessions.startSession("agent", `thread ${id} turn`, { threadId: id }),
+        // The thread id is the ownership scope every turn of this thread (and
+        // the arena row below) shares, so session_query stays inside the thread.
+        sessions.startSession("agent", `thread ${id} turn`, { threadId: id }, id),
       );
     // Tracks whether the ledger row reached a terminal: a consumer that stops
     // reading early ends the generator by return, and the finally below settles
@@ -244,7 +246,7 @@ export class ThreadService {
     // re-extracting per tool event would cost quadratic work on long runs.
     const toolEvents: ArenaEvent[] = [];
 
-    for await (const event of this.deps.arena.run(arenaRequest, { signal: options.signal })) {
+    for await (const event of this.deps.arena.run(arenaRequest, { signal: options.signal, owner: thread.id })) {
       collected.push(event);
       if (collected.length > this.answerTail) collected.shift();
       if (event.type === "action" || event.type === "observation") {

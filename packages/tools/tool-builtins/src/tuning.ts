@@ -26,6 +26,11 @@ export interface ToolTuning {
   webFetchTimeoutMs?: number;
   /** web_search HTTP timeout in ms (default 15000). */
   webSearchTimeoutMs?: number;
+  /**
+   * Operator opt-in for model-controlled fetches (web_fetch, mcp__fetch_url)
+   * to reach loopback targets. Default false: loopback stays denied.
+   */
+  modelFetchAllowLoopback?: boolean;
 }
 
 let active: ToolTuning = {};
@@ -39,4 +44,10 @@ export function setToolTuning(tuning: ToolTuning): void {
 export function toolTuningValue(key: keyof ToolTuning, fallback: number): number {
   const value = active[key];
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+/** Tuned boolean flag for a knob, falling back to the fail-closed default. */
+export function toolTuningFlag(key: keyof ToolTuning, fallback: boolean): boolean {
+  const value = active[key];
+  return typeof value === "boolean" ? value : fallback;
 }

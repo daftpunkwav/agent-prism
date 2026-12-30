@@ -65,12 +65,18 @@ import {
   type McpServerConfig,
   type McpTransport,
 } from "@agentprism/tool-mcp";
-import { selectToolNames } from "@agentprism/tool-registry";
 import { resolveRunWorkspace } from "./run-workspace.js";
-import { buildToolAccess, type AgentToolTuning, type RalphSpawn, type ScatterSpawn, type SubagentSpawn } from "./tool-access.js";
+import {
+  buildToolAccess,
+  type AgentToolTuning,
+  type DelegationReceipt,
+  type RalphSpawn,
+  type ScatterSpawn,
+  type SubagentSpawn,
+} from "./tool-access.js";
 
 // Spawn hook types stay on the agent public surface (moved to ./tool-access.js).
-export type { AgentToolTuning, RalphSpawn, ScatterSpawn, SubagentSpawn } from "./tool-access.js";
+export type { AgentToolTuning, DelegationReceipt, RalphSpawn, ScatterSpawn, SubagentSpawn } from "./tool-access.js";
 
 /** Runner dependencies: only infrastructure abstractions; framework-agnostic. */
 export interface AgentExecutionDeps {
@@ -114,6 +120,13 @@ export interface AgentRunSpec {
   mcpTransport?: McpTransport;
   /** Read-only session query port (absent = session_query stays placeholder). */
   sessions?: SessionQueryPort;
+  /**
+   * Ownership scope of this execution, assigned by the run owner (arena run
+   * row, builder session, thread). session_query reads only rows stamped with
+   * it; absent, the tool refuses every action instead of exposing the global
+   * ledger.
+   */
+  owner?: string;
   /**
    * Live ask_user channel (absent = ask_user stays headless record-and-defer).
    * Top-level only by default: nested runs deliberately do not inherit it,
@@ -356,6 +369,11 @@ export async function* runAgentExecution(
     // files appear only when the agent itself calls the plan/goal tools.
     // Delegation: the child shares the workspace (files stay visible to the parent).
     // (subagentDepth is hoisted above the try so the catch path shares it.)
+    // Effective tool names of the parent after every policy was applied (toolset
+    // or explicit allowlist, skill policy, in-process MCP joins). Snapshotted
+    // before remote MCP servers attach so delegated runs inherit exactly the
+    // parent's capability set -- and never top-level-only server processes.
+    let inheritedParentTools: readonly string[] = [];
     /**
      * Runs one delegated turn sharing this workspace: spawn uses blank
      * history, fork inherits the parent transcript plus the subtask as a new
@@ -379,7 +397,10 @@ export async function* runAgentExecution(
       excludeTools: readonly string[],
       inheritedHistory: ChatMessage[] = [],
     ): Promise<{ answer: string; failure: string | null }> => {
-      const nestedToolNames = (spec.toolNames ?? selectToolNames(spec.config.toolset)).filter(
+      // Derive the nested set from the parent's policy-applied effective set, not
+      // from the raw toolset/allowlist pre-image: otherwise skill_policy=off and
+      // the policy-selected MCP servers would be lost in the child.
+      const nestedToolNames = inheritedParentTools.filter(
         (name) => !excludeTools.includes(name),
       );
       const nestedEvents: ArenaEvent[] = [];
@@ -437,20 +458,22 @@ export async function* runAgentExecution(
     const subagentSpawn: SubagentSpawn | undefined =
       subagentDepth >= maxDelegationDepth
         ? undefined
-        : async (task: string, maxSteps: number, mode: "spawn" | "fork" = "spawn"): Promise<string> => {
+        : async (task: string, maxSteps: number, mode: "spawn" | "fork" = "spawn"): Promise<DelegationReceipt> => {
             // Fork inherits the parent transcript so far (prior turns plus the
             // current question for grounding); the subtask rides as the child
             // question. Parent history is already bounded by the chat contract.
             const inherited: ChatMessage[] =
               mode === "fork" ? [...spec.history, { role: "user", content: spec.question }] : [];
             const nested = await runDelegated(task, maxSteps, "/sub", [SUBAGENT_TOOL_NAME], inherited);
-            if (nested.failure !== null) return `(subagent failed: ${nested.failure})`;
-            return nested.answer;
+            if (nested.failure !== null) {
+              return { ok: false, text: `(subagent failed: ${nested.failure})`, error: nested.failure };
+            }
+            return { ok: true, text: nested.answer };
           };
     const ralphSpawn: RalphSpawn | undefined =
       subagentDepth >= maxDelegationDepth
         ? undefined
-        : async (objective: string, maxRounds: number): Promise<string> => {
+        : async (objective: string, maxRounds: number): Promise<DelegationReceipt> => {
             let handoff = "";
             let lastAnswer = "";
             for (let round = 1; round <= maxRounds; round += 1) {
@@ -467,22 +490,37 @@ export async function* runAgentExecution(
                 [SUBAGENT_TOOL_NAME, RALPH_TOOL_NAME],
               );
               if (nested.failure !== null) {
-                return `[ralph blocked in round ${round}]\n${nested.failure}`;
+                return {
+                  ok: false,
+                  text: `[ralph blocked in round ${round}]\n${nested.failure}`,
+                  error: nested.failure,
+                };
               }
               lastAnswer = nested.answer;
               handoff = lastAnswer.slice(0, RALPH_HANDOFF_CHARS);
               const status = parseRalphStatus(lastAnswer);
-              if (status === "complete") return `[ralph complete after ${round} round(s)]\n${lastAnswer}`;
-              if (status !== "continue") return `[ralph blocked after ${round} round(s)]\n${lastAnswer}`;
+              if (status === "complete") {
+                return { ok: true, text: `[ralph complete after ${round} round(s)]\n${lastAnswer}` };
+              }
+              // A model-reported blocked/budget-limited loop is a successful loop
+              // outcome (the child ran); only a failed child run surfaces ok:false.
+              if (status !== "continue") {
+                return { ok: true, text: `[ralph blocked after ${round} round(s)]\n${lastAnswer}` };
+              }
             }
-            return `[ralph budget-limited after ${maxRounds} round(s)]\n${lastAnswer}`;
+            return { ok: true, text: `[ralph budget-limited after ${maxRounds} round(s)]\n${lastAnswer}` };
           };
     // Scatter fan-out shares the delegation ceiling: children run at depth+1
     // with every delegation tool withheld, so fan-out can never recurse.
     const scatterSpawn: ScatterSpawn | undefined =
       subagentDepth >= maxDelegationDepth
         ? undefined
-        : async (tasks: string[], maxSteps: number, mode: "spawn" | "fork", strategy: "concat" | "vote"): Promise<string> => {
+        : async (
+            tasks: string[],
+            maxSteps: number,
+            mode: "spawn" | "fork",
+            strategy: "concat" | "vote",
+          ): Promise<DelegationReceipt> => {
             const inheritedBase: ChatMessage[] =
               mode === "fork" ? [...spec.history, { role: "user", content: spec.question }] : [];
             const results = new Array<{ answer: string; failure: string | null }>(tasks.length);
@@ -512,12 +550,37 @@ export async function* runAgentExecution(
             const settled = results.map((nested, index) =>
               nested.failure !== null ? `[task ${index + 1}/${tasks.length}: failed: ${nested.failure}]` : nested.answer,
             );
+            const failures = results.flatMap((nested, index) =>
+              nested.failure !== null ? [{ index, failure: nested.failure }] : [],
+            );
+            const failureText = failures
+              .map(({ index, failure }) => `task ${index + 1}: ${failure}`)
+              .join("; ");
             if (strategy === "vote") {
-              const { winner, counts } = majorityVote(settled);
-              const tally = counts.map((count, index) => `task ${index + 1}: ${count} vote(s)`).join(", ");
-              return `[scatter vote: task ${winner + 1} wins (${tally})]\n${settled[winner] as string}`;
+              // Failed children are not candidates: voting runs only over the
+              // successful answers so a failure memo can never outvote or tie a
+              // real answer.
+              const eligible = results.flatMap((nested, index) =>
+                nested.failure === null ? [{ index, answer: nested.answer }] : [],
+              );
+              if (eligible.length === 0) {
+                return {
+                  ok: false,
+                  text: `[scatter vote failed: no task produced an answer]\n${settled.join("\n")}`,
+                  error: failureText,
+                };
+              }
+              const { winner, counts } = majorityVote(eligible.map((entry) => entry.answer));
+              const winnerTask = eligible[winner] as { index: number; answer: string };
+              const tally = eligible
+                .map((entry, position) => `task ${entry.index + 1}: ${counts[position] ?? 0} vote(s)`)
+                .join(", ");
+              const failedNote = failures.length === 0 ? "" : `\n[failed and not voted: ${failureText}]`;
+              const text = `[scatter vote: task ${winnerTask.index + 1} wins (${tally})]\n${winnerTask.answer}${failedNote}`;
+              return failures.length === 0 ? { ok: true, text } : { ok: false, text, error: failureText };
             }
-            return settled.map((answer, index) => `[task ${index + 1}/${tasks.length}]\n${answer}`).join("\n\n");
+            const text = settled.map((answer, index) => `[task ${index + 1}/${tasks.length}]\n${answer}`).join("\n\n");
+            return failures.length === 0 ? { ok: true, text } : { ok: false, text, error: failureText };
           };
     // Column policies read from the typed config (PipelineConfig always carries
     // them — schema defaults or baseline/builder assembly fill every field).
@@ -579,6 +642,7 @@ export async function* runAgentExecution(
         mcpPolicy: spec.config.mcp_policy,
         skillPolicy,
         sessions: spec.sessions,
+        owner: spec.owner,
         approvalMode: spec.config.approval_mode,
         sandboxMode: spec.config.sandbox_mode,
         askUser: subagentDepth === 0 || spec.propagateAskUser === true ? spec.askUser : undefined,
@@ -597,6 +661,9 @@ export async function* runAgentExecution(
         return feedback.text;
       },
     };
+    // Freeze the parent's effective set before the top-level-only remote MCP
+    // servers can join the live names Set (agent-execution below).
+    inheritedParentTools = [...context.tools.names];
     // External MCP servers attach top-level only (nested runs inherit files,
     // not server processes); explicit toolNames overrides stay authoritative;
     // read_only columns never gain remote tools (their mutation surface is

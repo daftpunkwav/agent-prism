@@ -20,8 +20,10 @@ import {
   type McpPolicy,
   type SandboxMode,
   type SessionQueryPort,
+  type SessionRecord,
   type SkillPolicy,
   type ToolDefinition,
+  type ToolExecutionResult,
   type ToolExecuteOptions,
   type ToolWorkspace,
 } from "@agentprism/contracts";
@@ -54,16 +56,36 @@ import {
   SUBAGENT_TOOL_NAME,
 } from "@agentprism/tool-builtins";
 import { mcpToolsForPolicy, MCP_FETCH_TIMEOUT_MS, registerMcpTools } from "@agentprism/tool-mcp";
-import { selectToolNames } from "@agentprism/tool-registry";
+import { MapToolRegistry, selectToolNames } from "@agentprism/tool-registry";
+
+/**
+ * Structured receipt of one delegated child run. `ok=false` is a failed child
+ * (it never echoes into a success receipt); `text` always stays readable so the
+ * parent model still sees partial answers and the failure reason.
+ */
+export interface DelegationReceipt {
+  ok: boolean;
+  text: string;
+  /** Child error when `ok` is false. */
+  error?: string;
+}
+
+/** Maps a delegation receipt onto the tool-result contract: failed children surface ok:false. */
+function delegationResult(receipt: DelegationReceipt, prefix = ""): ToolExecutionResult {
+  const text = prefix === "" ? receipt.text : `${prefix} ${receipt.text}`;
+  return receipt.ok
+    ? { result: text, fileDiff: null, ok: true }
+    : { result: text, fileDiff: null, ok: false, code: "workspace_error" };
+}
 
 /**
  * Runs one nested turn and resolves its final answer text (never throws: failures become text).
  * mode=spawn starts blank-history; mode=fork inherits the parent transcript so far.
  */
-export type SubagentSpawn = (task: string, maxSteps: number, mode?: "spawn" | "fork") => Promise<string>;
+export type SubagentSpawn = (task: string, maxSteps: number, mode?: "spawn" | "fork") => Promise<DelegationReceipt>;
 
 /** Runs bounded fresh-child rounds toward one objective (never throws: failures become text). */
-export type RalphSpawn = (objective: string, maxRounds: number) => Promise<string>;
+export type RalphSpawn = (objective: string, maxRounds: number) => Promise<DelegationReceipt>;
 
 /**
  * Operator-tunable delegation/fetch knobs for one column execution. Absent
@@ -76,6 +98,11 @@ export interface AgentToolTuning {
   ralphMaxRounds?: number;
   /** Per-fetch timeout in ms for the in-process MCP fetch server (default 15000). */
   mcpFetchTimeoutMs?: number;
+  /**
+   * Operator opt-in for model-controlled fetches (web_fetch, mcp__fetch_url) to
+   * reach loopback targets (default false: loopback stays denied).
+   */
+  modelFetchAllowLoopback?: boolean;
 }
 
 /** Wraps a ralph hook as the live ralph_loop ToolDefinition (same name/schema as the placeholder). */
@@ -88,7 +115,7 @@ function liveRalphTool(spawn: RalphSpawn, tuning: AgentToolTuning): ToolDefiniti
         return { result: "Error: objective must be a non-empty goal description", fileDiff: null, ok: false, code: "workspace_error" };
       }
       const maxRounds = Math.min(tuning.ralphMaxRounds ?? RALPH_MAX_ROUNDS, Math.max(1, readInt(args, "max_rounds", RALPH_DEFAULT_ROUNDS)));
-      return { result: await spawn(objective, maxRounds), fileDiff: null, ok: true };
+      return delegationResult(await spawn(objective, maxRounds));
     },
   };
 }
@@ -102,18 +129,61 @@ function readLimit(args: Record<string, unknown>, key: string): number {
   return Math.min(SESSION_QUERY_MAX_LIMIT, Math.max(1, Math.trunc(num)));
 }
 
-/** Wraps a session query port as the live session_query ToolDefinition. */
-function liveSessionQueryTool(sessions: SessionQueryPort): ToolDefinition {
+/**
+ * View of a session query port restricted to one ownership scope. Listing
+ * pushes the scope into the store filter and re-checks the returned rows;
+ * detail and blob reads compare the record's owner and answer null on mismatch
+ * (identical to unknown), so a foreign id is indistinguishable from a missing
+ * one. Rows without an owner (legacy) never match a scope.
+ */
+function scopedSessionQuery(sessions: SessionQueryPort, owner: string): SessionQueryPort {
+  const owns = (record: SessionRecord): boolean => record.owner === owner;
+  const scoped: SessionQueryPort = {
+    async listSessions(filter = {}) {
+      const rows = await sessions.listSessions({ ...filter, owner });
+      return rows.filter(owns);
+    },
+    async getSession(id) {
+      const detail = await sessions.getSession(id);
+      return detail !== null && owns(detail.record) ? detail : null;
+    },
+  };
+  if (sessions.readSessionBlob !== undefined) {
+    const readBlob = sessions.readSessionBlob;
+    scoped.readSessionBlob = async (id, seq) => {
+      const detail = await sessions.getSession(id);
+      return detail !== null && owns(detail.record) ? readBlob(id, seq) : null;
+    };
+  }
+  return scoped;
+}
+
+/**
+ * Wraps a session query port as the live session_query ToolDefinition.
+ * Without an ownership scope every action refuses: the ledger is global and
+ * the tool must fail closed rather than expose other executions' rows.
+ */
+function liveSessionQueryTool(sessions: SessionQueryPort, owner?: string): ToolDefinition {
+  const scope = owner !== undefined && owner.trim() !== "" ? owner.trim() : null;
+  const scoped = scope === null ? null : scopedSessionQuery(sessions, scope);
   return {
     ...sessionQueryPlaceholderTool,
     execute: async (_workspace, args) => {
+      if (scoped === null) {
+        return {
+          result: "Error: session_query is unavailable: this execution has no ownership scope",
+          fileDiff: null,
+          ok: false,
+          code: "workspace_error",
+        };
+      }
       // Action names are case-tolerant so a cased call still binds instead of error-looping.
       const action = String(args.action ?? "").trim().toLowerCase();
       if (action === "list") {
         const limit = readLimit(args, "limit");
         let records: Awaited<ReturnType<SessionQueryPort["listSessions"]>>;
         try {
-          records = await sessions.listSessions({ limit });
+          records = await scoped.listSessions({ limit });
         } catch (error) {
           return { result: `Error: session list failed: ${sanitizeErrorMessage(error)}`, fileDiff: null, ok: false, code: "workspace_error" };
         }
@@ -131,7 +201,7 @@ function liveSessionQueryTool(sessions: SessionQueryPort): ToolDefinition {
         const limit = readLimit(args, "limit");
         let detail: Awaited<ReturnType<SessionQueryPort["getSession"]>>;
         try {
-          detail = await sessions.getSession(id);
+          detail = await scoped.getSession(id);
         } catch (error) {
           return { result: `Error: session read failed: ${sanitizeErrorMessage(error)}`, fileDiff: null, ok: false, code: "workspace_error" };
         }
@@ -157,12 +227,12 @@ function liveSessionQueryTool(sessions: SessionQueryPort): ToolDefinition {
         if (!Number.isInteger(rawSeq) || rawSeq < 0) {
           return { result: "Error: read_entry needs a seq from the read listing", fileDiff: null, ok: false, code: "workspace_error" };
         }
-        if (sessions.readSessionBlob === undefined) {
+        if (scoped.readSessionBlob === undefined) {
           return { result: "Error: session blob reads are not supported by this runtime", fileDiff: null, ok: false, code: "workspace_error" };
         }
         let blob: string | null;
         try {
-          blob = await sessions.readSessionBlob(id, rawSeq);
+          blob = await scoped.readSessionBlob(id, rawSeq);
         } catch (error) {
           return { result: `Error: session blob read failed: ${sanitizeErrorMessage(error)}`, fileDiff: null, ok: false, code: "workspace_error" };
         }
@@ -194,7 +264,7 @@ export type ScatterSpawn = (
   maxSteps: number,
   mode: "spawn" | "fork",
   strategy: "concat" | "vote",
-) => Promise<string>;
+) => Promise<DelegationReceipt>;
 
 /** Wraps a scatter hook as the live scatter ToolDefinition (same name/schema as the placeholder). */
 function liveScatterTool(spawn: ScatterSpawn): ToolDefinition {
@@ -212,7 +282,7 @@ function liveScatterTool(spawn: ScatterSpawn): ToolDefinition {
       const maxSteps = Math.min(SCATTER_MAX_STEPS, Math.max(1, readInt(args, "max_steps", SCATTER_DEFAULT_STEPS)));
       const mode = normalizeSubagentMode(args.mode);
       const strategy = String(args.strategy ?? "").trim().toLowerCase() === "vote" ? "vote" : "concat";
-      return { result: await spawn(tasks, maxSteps, mode, strategy), fileDiff: null, ok: true };
+      return delegationResult(await spawn(tasks, maxSteps, mode, strategy));
     },
   };
 }
@@ -228,8 +298,10 @@ function liveSubagentTool(spawn: SubagentSpawn, tuning: AgentToolTuning): ToolDe
       }
       const maxSteps = Math.min(tuning.subagentMaxSteps ?? SUBAGENT_MAX_STEPS, Math.max(1, readInt(args, "max_steps", SUBAGENT_DEFAULT_STEPS)));
       const mode = normalizeSubagentMode(args.mode);
-      const answer = await spawn(task, maxSteps, mode);
-      return { result: mode === "fork" ? `[forked context] ${answer}` : answer, fileDiff: null, ok: true };
+      const receipt = await spawn(task, maxSteps, mode);
+      // The fork marker only labels a successful inherited answer; failure text
+      // already carries its own context.
+      return delegationResult(receipt, receipt.ok && mode === "fork" ? "[forked context]" : "");
     },
   };
 }
@@ -239,9 +311,15 @@ function liveSubagentTool(spawn: SubagentSpawn, tuning: AgentToolTuning): ToolDe
  * read from tool-builtins, adapted to the seam's contract. HTTP failures throw
  * so the tool surfaces the status; policy rejections stay UrlValidationError.
  */
-async function safeFetchUrl(url: string, signal: AbortSignal | undefined, timeoutMs: number): Promise<string> {
+async function safeFetchUrl(
+  url: string,
+  signal: AbortSignal | undefined,
+  timeoutMs: number,
+  allowLoopback: boolean,
+): Promise<string> {
   const { response, text } = await safeFetchText(url, {
     signal: signal ?? AbortSignal.timeout(timeoutMs),
+    policy: { allowLoopback },
   });
   if (!response.ok) throw new Error(`HTTP ${response.status} ${response.statusText}`);
   return text;
@@ -271,6 +349,12 @@ export interface ToolAccessInput {
   /** Skill availability policy of the column config (default "on_demand"). */
   skillPolicy?: SkillPolicy;
   sessions?: SessionQueryPort;
+  /**
+   * Ownership scope of this execution (server-assigned, never model-supplied).
+   * session_query only lists/reads rows stamped with this scope; absent, the
+   * tool stays registered but refuses every action (fail-closed).
+   */
+  owner?: string;
   /** Approval review mode of the column config (default "auto"). */
   approvalMode?: ApprovalMode;
   /** OS write-containment mode of the column config (default "off"). */
@@ -297,6 +381,7 @@ export function buildToolAccess(input: ToolAccessInput): ToolAccess {
     ralphSpawn,
     scatterSpawn,
     sessions,
+    owner,
     askUser,
   } = input;
   const mcpPolicy = input.mcpPolicy ?? "off";
@@ -309,38 +394,59 @@ export function buildToolAccess(input: ToolAccessInput): ToolAccess {
   // One repeat tracker per column execution (shared by direct and LC-bridged
   // calls through this access; nested runs build their own access).
   const repeats = new RepeatTracker();
+  // MCP tools the policy and toolset allow at all: filesystem servers join every
+  // toolset, the fetch server only full.
+  const allowedMcpForToolset = mcpToolsForPolicy(mcpPolicy).filter((name) => {
+    if (name === "mcp__fetch_url") return toolset === "full";
+    return true;
+  });
   const names = new Set(
     toolNames !== undefined
-      ? full.listDefinitions().map((d) => d.name).filter((name) => toolNames.includes(name))
+      // Explicit allowlists may name policy-allowed MCP tools too (nested runs
+      // inherit their parent's effective set, which includes them); names the
+      // policy or toolset does not allow stay dropped.
+      ? [...full.listDefinitions().map((d) => d.name), ...allowedMcpForToolset].filter((name) => toolNames.includes(name))
       : selectToolNames(toolset),
   );
   // Skill policy off removes the skill tool so the model cannot load runbooks;
   // preloaded keeps the tool (workspace overrides may still matter) but the
   // prompt already carries the bundled bodies (see skillPreloadBlock below).
-  if (toolNames === undefined && skillPolicy === "off") {
+  // This is a policy, not a toolset default: an explicit allowlist (builder
+  // compositions, nested runs inheriting the parent's effective set) never
+  // re-enables a disabled capability.
+  if (skillPolicy === "off") {
     names.delete("skill");
   }
   const registry = full.select([...names]);
   // MCP attachment: filesystem servers join every toolset; the fetch server only
   // joins full (mirrors web_fetch/web_search staying out of edit_run/read_only).
-  // Explicit toolNames overrides (builder sessions) stay authoritative: MCP joins
-  // only the toolset-derived path so an operator allowlist is never broadened.
-  if (toolNames === undefined) {
-    const wanted = mcpToolsForPolicy(mcpPolicy).filter((name) => {
-      if (name === "mcp__fetch_url") return toolset === "full";
-      return true;
+  // An explicit toolNames allowlist (builder sessions, nested runs that
+  // inherited their parent's effective set) registers only MCP names already in
+  // that allowlist: policy can never broaden an allowlist, while a nested run
+  // keeps the in-process MCP servers its parent actually had.
+  const allowedMcp =
+    toolNames === undefined
+      ? allowedMcpForToolset
+      : allowedMcpForToolset.filter((name) => names.has(name));
+  if (allowedMcp.length > 0) {
+    const fetchTimeoutMs = tuning.mcpFetchTimeoutMs ?? MCP_FETCH_TIMEOUT_MS;
+    const allowLoopback = tuning.modelFetchAllowLoopback === true;
+    // timeoutMs is the fetch tool's declared budget as well as the host fetch
+    // budget: the registry arms its deadline from the declaration, so the
+    // operator's MCP_FETCH_TIMEOUT_MS must reach both (otherwise fetches are
+    // silently clamped to the module default).
+    // Stage the policy's servers separately and copy only the allowed
+    // definitions into this execution's registry, so drivers (which bind every
+    // registered definition) never see an unauthorized MCP tool.
+    const staging = new MapToolRegistry();
+    registerMcpTools(staging, mcpPolicy, {
+      fetchUrl: (url, signal) => safeFetchUrl(url, signal, fetchTimeoutMs, allowLoopback),
+      timeoutMs: fetchTimeoutMs,
     });
-    if (wanted.length > 0) {
-      const fetchTimeoutMs = tuning.mcpFetchTimeoutMs ?? MCP_FETCH_TIMEOUT_MS;
-      // timeoutMs is the fetch tool's declared budget as well as the host fetch
-      // budget: the registry arms its deadline from the declaration, so the
-      // operator's MCP_FETCH_TIMEOUT_MS must reach both (otherwise fetches are
-      // silently clamped to the module default).
-      for (const name of registerMcpTools(registry, mcpPolicy, {
-        fetchUrl: (url, signal) => safeFetchUrl(url, signal, fetchTimeoutMs),
-        timeoutMs: fetchTimeoutMs,
-      })) {
-        if (wanted.includes(name)) names.add(name);
+    for (const definition of staging.listDefinitions()) {
+      if (allowedMcp.includes(definition.name)) {
+        registry.register(definition);
+        names.add(definition.name);
       }
     }
   }
@@ -360,7 +466,7 @@ export function buildToolAccess(input: ToolAccessInput): ToolAccess {
   // overwrites it exactly when a query port is injected. Without a port the
   // tool stays listed but fail-closed (same pattern as delegation tools).
   if (sessions !== undefined && names.has(SESSION_QUERY_TOOL_NAME)) {
-    registry.register(liveSessionQueryTool(sessions));
+    registry.register(liveSessionQueryTool(sessions, owner));
   }
   // The placeholder-free headless definition is overwritten exactly when a live human
   // channel is injected (same pattern as delegation tools): without the port, ask_user

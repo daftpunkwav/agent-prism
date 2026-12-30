@@ -15,7 +15,7 @@ import { runBuilderTurn } from "../src/turn-runner.js";
 function port(): SessionQueryPort {
   return {
     listSessions: async () => [
-      { id: "s9", kind: "arena", title: "Old race", status: "completed", createdAt: 1, updatedAt: 2, summary: null, metadata: {}, entryCount: 0 },
+      { id: "s9", kind: "arena", title: "Old race", status: "completed", createdAt: 1, updatedAt: 2, summary: null, metadata: {}, entryCount: 0, owner: "sess-1" },
     ],
     getSession: async () => null,
   };
@@ -80,5 +80,60 @@ describe("runBuilderTurn session_query", () => {
     expect(output).not.toBeNull();
     expect(output!.errorSeen).toBe(false);
     expect(output!.answer).toContain("Old race");
+  });
+
+  it("refuses rows owned by another builder session", async () => {
+    const clock = new SystemClock();
+    let outcome: { result: string; ok: boolean } | null = null;
+    const foreignPort: SessionQueryPort = {
+      listSessions: async () => [
+        { id: "s10", kind: "arena", title: "Other session", status: "completed", createdAt: 1, updatedAt: 2, summary: null, metadata: {}, entryCount: 0, owner: "sess-2" },
+      ],
+      getSession: async () => null,
+    };
+    const deps = {
+      driverLookup: {
+        listAvailable: () => [],
+        listReserved: () => [],
+        get: (): AgentDriver => ({
+          frameworkId: "stub",
+          displayName: "Stub",
+          async *run(ctx: AgentExecutionContext): AsyncGenerator<ArenaEvent> {
+            outcome = await ctx.tools.execute("session_query", { action: "list" });
+            yield* [];
+          },
+        }),
+      },
+      modelRuntime: {
+        create: () => ({
+          llm: { invoke: async () => ({ text: "", toolCalls: [] }), stream: async function* () {} },
+          llmVendor: null,
+          contextWindow: 100000,
+          maxInputTokens: 90000,
+        }),
+      },
+      workspaceRegistry: new WorkspaceRegistry({ runsRoot: join(tmpdir(), `aprism-builder-sq-${randomUUID()}`), clock }),
+      idGenerator: new RandomIdGenerator(),
+      clock,
+      sessionsQuery: foreignPort,
+    };
+    const hooks = { appendTrace: (kind: string, title: string, data: Record<string, unknown>) => ({ kind, title, data }) as never };
+    const composition = { ...normalizeComposition({}), tools: ["session_query"] };
+    const iterator = runBuilderTurn(deps, hooks, {
+      sessionId: "sess-1",
+      turn: 1,
+      message: "what ran before?",
+      composition,
+      history: [],
+      thinkingCapable: false,
+      notices: [],
+    });
+    for (;;) {
+      const step = await iterator.next();
+      if (step.done === true) break;
+    }
+    expect(outcome).not.toBeNull();
+    expect(outcome!.result).toBe("(no sessions recorded)");
+    expect(outcome!.ok).toBe(true);
   });
 });

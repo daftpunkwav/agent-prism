@@ -60,9 +60,24 @@ export class SessionService {
     this.clock = deps.clock ?? new SystemClock();
   }
 
-  /** Starts an active session; blank/hostile titles normalize or fall back. */
-  async startSession(kind: SessionKind, title: string, metadata?: SessionRecord["metadata"]): Promise<SessionRecord> {
-    const record = await this.store.create({ kind, title: firstUsableTitle([title]), metadata });
+  /**
+   * Starts an active session; blank/hostile titles normalize or fall back.
+   * `owner` is the execution scope allowed to read this row through agent
+   * tools; absent, the store stamps the new id (never readable by another
+   * execution) while operator routes keep listing every scope.
+   */
+  async startSession(
+    kind: SessionKind,
+    title: string,
+    metadata?: SessionRecord["metadata"],
+    owner?: string,
+  ): Promise<SessionRecord> {
+    const record = await this.store.create({
+      kind,
+      title: firstUsableTitle([title]),
+      metadata,
+      ...(owner === undefined ? {} : { owner }),
+    });
     this.telemetry.started(record.id, kind, this.clock.now());
     return record;
   }

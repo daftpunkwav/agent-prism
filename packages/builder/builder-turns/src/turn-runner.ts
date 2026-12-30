@@ -233,6 +233,9 @@ export async function* runBuilderTurn(
         existingWorkspaceName: input.workspaceName,
         toolNames: boundToolNames,
         sessions: deps.sessionsQuery,
+        // Agent-scoped ledger reads: the builder session is the ownership scope
+        // shared by every turn (and its /compact row) of this session.
+        owner: input.sessionId,
         contextTuning: deps.contextTuning,
         toolTuning: deps.toolTuning,
         harnessMaxRetries: deps.harnessMaxRetries,

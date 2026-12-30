@@ -68,7 +68,12 @@ import {
  * environment/telemetry) intact.
  */
 export interface BuilderSessionLedger {
-  startSession(kind: SessionKind, title: string, metadata?: SessionRecord["metadata"]): Promise<SessionRecord>;
+  startSession(
+    kind: SessionKind,
+    title: string,
+    metadata?: SessionRecord["metadata"],
+    owner?: string,
+  ): Promise<SessionRecord>;
   completeSession(id: string, summary?: string, metadata?: SessionRecord["metadata"]): Promise<SessionRecord>;
   cancelSession(id: string, reason?: string): Promise<SessionRecord>;
   failSession(id: string, reason: string): Promise<SessionRecord>;
@@ -337,7 +342,7 @@ export class BuilderService {
           builderSession: id,
           turn: record.turnCount,
           maintenance: "compact",
-        }),
+        }, id),
       );
       const trace = this.traceLogFor(id);
       const startEntry = trace.append("session", `Compact started · ${record.history.length} messages, ${before} chars`, {
@@ -486,7 +491,7 @@ export class BuilderService {
         this.deps.sessions.startSession("builder", question === "" ? "builder turn" : question.slice(0, 80), {
           builderSession: id,
           turn: record.turnCount + 1,
-        }),
+        }, id),
       );
 
       const trace = this.traceLogFor(id);
