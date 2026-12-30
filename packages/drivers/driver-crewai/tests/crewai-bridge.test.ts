@@ -170,4 +170,27 @@ describe("runCrewaiFrameworkBridge", () => {
       vi.unstubAllEnvs();
     }
   });
+
+  it("fails the column when a completion throws instead of reporting an empty success", async () => {
+    const llm: LlmAdapter = {
+      invoke: async () => {
+        throw new Error("model endpoint exploded");
+      },
+      async *stream() {},
+    };
+    const events: ArenaEvent[] = [];
+    for await (const event of runCrewaiFrameworkBridge({
+      context: contextWith(llm),
+      interpreter: process.execPath,
+      bootstrapPath: FAKE_BOOTSTRAP,
+    })) {
+      events.push(event);
+    }
+
+    const complete = events.at(-1);
+    expect(complete?.type).toBe("complete");
+    expect(complete?.metrics?.success).toBe(false);
+    const error = events.find((event) => event.type === "error");
+    expect(error?.message).toContain("model endpoint exploded");
+  }, 15_000);
 });
