@@ -30,7 +30,7 @@ export async function reflectOnFailure(
       [{ role: "user", content: reflectInstruction(question, answer, verificationReason) }],
       { signal: options.signal },
     );
-    recordAdapterUsage(response.usage, options.tracker);
+    recordAdapterUsage(response.usage, options.tracker, { updatesContext: false });
     const cleaned = sanitizeForJson(response.text);
     const result = JSON.parse(cleaned) as Record<string, unknown>;
     const strategy = typeof result.strategy === "string" ? result.strategy : undefined;

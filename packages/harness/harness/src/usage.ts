@@ -9,7 +9,7 @@
  * Single source shared by drivers' event translation and harness logic.
  */
 
-import type { TokenTracker } from "@agentprism/telemetry";
+import type { AddUsageOptions, TokenTracker } from "@agentprism/telemetry";
 
 interface UsageLike {
   input_tokens?: unknown;
@@ -56,14 +56,17 @@ export function extractLlmUsage(data: unknown): { inputTokens: number; outputTok
  * Single implementation for the judge/reflect/evolve chain: wraps the payload so the
  * full shape matrix above applies (earlier per-file copies only knew two namings).
  * Non-positive or non-finite values are left to the tracker's own guards.
+ * Options are forwarded to the tracker, so auxiliary calls can record their
+ * usage without replacing the session's context snapshot.
  */
 export function recordAdapterUsage(
   usage: Record<string, unknown> | undefined,
   tracker: TokenTracker | undefined,
+  options?: AddUsageOptions,
 ): void {
   if (tracker === undefined || usage === undefined) return;
   const extracted = extractLlmUsage({ usage_metadata: usage });
   if (extracted !== null) {
-    tracker.addUsage(extracted);
+    tracker.addUsage(extracted, options);
   }
 }

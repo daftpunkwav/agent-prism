@@ -32,7 +32,7 @@ export async function proposeHarnessEdit(
       [{ role: "user", content: evolveInstruction(question, currentPrompt, reflection) }],
       { signal: options.signal },
     );
-    recordAdapterUsage(response.usage, options.tracker);
+    recordAdapterUsage(response.usage, options.tracker, { updatesContext: false });
     const cleaned = sanitizeForJson(response.text);
     return JSON.parse(cleaned) as Record<string, unknown>;
   } catch (error) {

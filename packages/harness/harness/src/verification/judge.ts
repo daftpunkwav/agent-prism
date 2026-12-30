@@ -35,7 +35,9 @@ export async function verifyResult(
       [{ role: "user", content: judgeInstruction(question, answer, toolCalls) }],
       { signal: options.signal },
     );
-    recordAdapterUsage(response.usage, options.tracker);
+    // Verification runs after the session turns and must not replace the context
+    // pressure snapshot with the judge prompt's smaller footprint.
+    recordAdapterUsage(response.usage, options.tracker, { updatesContext: false });
     const cleaned = sanitizeForJson(response.text);
     const result = JSON.parse(cleaned) as Record<string, unknown>;
     return {
