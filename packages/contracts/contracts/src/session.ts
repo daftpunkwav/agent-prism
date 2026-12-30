@@ -28,6 +28,9 @@ export type SessionKind = (typeof SESSION_KINDS)[number];
 export const SESSION_STATUSES = ["active", "completed", "failed", "cancelled"] as const;
 export type SessionStatus = (typeof SESSION_STATUSES)[number];
 
+/** Max ownership-scope length (opaque id, not a transcript field). */
+export const MAX_SESSION_OWNER_CHARS = 200;
+
 /** Durable execution-session record. */
 export interface SessionRecord {
   id: string;
@@ -41,6 +44,13 @@ export interface SessionRecord {
   /** Small factual counters/snapshots (counts, not transcripts). */
   metadata: Record<string, string | number | boolean>;
   entryCount: number;
+  /**
+   * Opaque ownership scope stamped at creation (the owning execution/lineage).
+   * Shipped stores always stamp it; an absent or "" value is a legacy row and
+   * never matches an execution scope, so agent tools fail closed on it while
+   * operator views list every scope.
+   */
+  owner?: string;
 }
 
 /** Milestone channel: lifecycle transitions, verdicts, operator notes. */
@@ -61,6 +71,11 @@ export interface SessionCreateInput {
   kind: SessionKind;
   title: string;
   metadata?: Record<string, string | number | boolean>;
+  /**
+   * Owning execution scope; stores stamp the new id when absent so an
+   * unowned-by-caller row is never readable through another execution's scope.
+   */
+  owner?: string;
 }
 
 /** Completion patch: summary and extra counters merged at finish time. */
@@ -74,6 +89,8 @@ export interface SessionListFilter {
   kind?: SessionKind;
   status?: SessionStatus;
   limit?: number;
+  /** Exact ownership-scope match ("" matches only legacy unowned rows). */
+  owner?: string;
 }
 
 /** POST /api/sessions/export request: batch export by id (capped; missing ids skipped). */

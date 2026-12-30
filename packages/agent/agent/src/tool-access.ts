@@ -20,6 +20,7 @@ import {
   type McpPolicy,
   type SandboxMode,
   type SessionQueryPort,
+  type SessionRecord,
   type SkillPolicy,
   type ToolDefinition,
   type ToolExecuteOptions,
@@ -102,18 +103,61 @@ function readLimit(args: Record<string, unknown>, key: string): number {
   return Math.min(SESSION_QUERY_MAX_LIMIT, Math.max(1, Math.trunc(num)));
 }
 
-/** Wraps a session query port as the live session_query ToolDefinition. */
-function liveSessionQueryTool(sessions: SessionQueryPort): ToolDefinition {
+/**
+ * View of a session query port restricted to one ownership scope. Listing
+ * pushes the scope into the store filter and re-checks the returned rows;
+ * detail and blob reads compare the record's owner and answer null on mismatch
+ * (identical to unknown), so a foreign id is indistinguishable from a missing
+ * one. Rows without an owner (legacy) never match a scope.
+ */
+function scopedSessionQuery(sessions: SessionQueryPort, owner: string): SessionQueryPort {
+  const owns = (record: SessionRecord): boolean => record.owner === owner;
+  const scoped: SessionQueryPort = {
+    async listSessions(filter = {}) {
+      const rows = await sessions.listSessions({ ...filter, owner });
+      return rows.filter(owns);
+    },
+    async getSession(id) {
+      const detail = await sessions.getSession(id);
+      return detail !== null && owns(detail.record) ? detail : null;
+    },
+  };
+  if (sessions.readSessionBlob !== undefined) {
+    const readBlob = sessions.readSessionBlob;
+    scoped.readSessionBlob = async (id, seq) => {
+      const detail = await sessions.getSession(id);
+      return detail !== null && owns(detail.record) ? readBlob(id, seq) : null;
+    };
+  }
+  return scoped;
+}
+
+/**
+ * Wraps a session query port as the live session_query ToolDefinition.
+ * Without an ownership scope every action refuses: the ledger is global and
+ * the tool must fail closed rather than expose other executions' rows.
+ */
+function liveSessionQueryTool(sessions: SessionQueryPort, owner?: string): ToolDefinition {
+  const scope = owner !== undefined && owner.trim() !== "" ? owner.trim() : null;
+  const scoped = scope === null ? null : scopedSessionQuery(sessions, scope);
   return {
     ...sessionQueryPlaceholderTool,
     execute: async (_workspace, args) => {
+      if (scoped === null) {
+        return {
+          result: "Error: session_query is unavailable: this execution has no ownership scope",
+          fileDiff: null,
+          ok: false,
+          code: "workspace_error",
+        };
+      }
       // Action names are case-tolerant so a cased call still binds instead of error-looping.
       const action = String(args.action ?? "").trim().toLowerCase();
       if (action === "list") {
         const limit = readLimit(args, "limit");
         let records: Awaited<ReturnType<SessionQueryPort["listSessions"]>>;
         try {
-          records = await sessions.listSessions({ limit });
+          records = await scoped.listSessions({ limit });
         } catch (error) {
           return { result: `Error: session list failed: ${sanitizeErrorMessage(error)}`, fileDiff: null, ok: false, code: "workspace_error" };
         }
@@ -131,7 +175,7 @@ function liveSessionQueryTool(sessions: SessionQueryPort): ToolDefinition {
         const limit = readLimit(args, "limit");
         let detail: Awaited<ReturnType<SessionQueryPort["getSession"]>>;
         try {
-          detail = await sessions.getSession(id);
+          detail = await scoped.getSession(id);
         } catch (error) {
           return { result: `Error: session read failed: ${sanitizeErrorMessage(error)}`, fileDiff: null, ok: false, code: "workspace_error" };
         }
@@ -157,12 +201,12 @@ function liveSessionQueryTool(sessions: SessionQueryPort): ToolDefinition {
         if (!Number.isInteger(rawSeq) || rawSeq < 0) {
           return { result: "Error: read_entry needs a seq from the read listing", fileDiff: null, ok: false, code: "workspace_error" };
         }
-        if (sessions.readSessionBlob === undefined) {
+        if (scoped.readSessionBlob === undefined) {
           return { result: "Error: session blob reads are not supported by this runtime", fileDiff: null, ok: false, code: "workspace_error" };
         }
         let blob: string | null;
         try {
-          blob = await sessions.readSessionBlob(id, rawSeq);
+          blob = await scoped.readSessionBlob(id, rawSeq);
         } catch (error) {
           return { result: `Error: session blob read failed: ${sanitizeErrorMessage(error)}`, fileDiff: null, ok: false, code: "workspace_error" };
         }
@@ -271,6 +315,12 @@ export interface ToolAccessInput {
   /** Skill availability policy of the column config (default "on_demand"). */
   skillPolicy?: SkillPolicy;
   sessions?: SessionQueryPort;
+  /**
+   * Ownership scope of this execution (server-assigned, never model-supplied).
+   * session_query only lists/reads rows stamped with this scope; absent, the
+   * tool stays registered but refuses every action (fail-closed).
+   */
+  owner?: string;
   /** Approval review mode of the column config (default "auto"). */
   approvalMode?: ApprovalMode;
   /** OS write-containment mode of the column config (default "off"). */
@@ -297,6 +347,7 @@ export function buildToolAccess(input: ToolAccessInput): ToolAccess {
     ralphSpawn,
     scatterSpawn,
     sessions,
+    owner,
     askUser,
   } = input;
   const mcpPolicy = input.mcpPolicy ?? "off";
@@ -360,7 +411,7 @@ export function buildToolAccess(input: ToolAccessInput): ToolAccess {
   // overwrites it exactly when a query port is injected. Without a port the
   // tool stays listed but fail-closed (same pattern as delegation tools).
   if (sessions !== undefined && names.has(SESSION_QUERY_TOOL_NAME)) {
-    registry.register(liveSessionQueryTool(sessions));
+    registry.register(liveSessionQueryTool(sessions, owner));
   }
   // The placeholder-free headless definition is overwritten exactly when a live human
   // channel is injected (same pattern as delegation tools): without the port, ask_user

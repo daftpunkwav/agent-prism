@@ -191,11 +191,12 @@ export class ArenaService {
    * when the consumer stops reading early — so runs stay queryable after disconnect.
    *
    * @param request Validated run request (malformed shapes fall back, never throw here).
-   * @param options AbortSignal for client disconnect (aborted runs land cancelled).
+   * @param options AbortSignal for client disconnect (aborted runs land cancelled);
+   *   `owner` is an internal ownership scope (thread turns pass their thread id).
    * @yields ArenaEvents from every column plus terminal completion; failures converge
    *   into error events and rethrow after the ledger fail row.
    */
-  async *run(request: ArenaRunRequest, options: { signal?: AbortSignal } = {}): AsyncGenerator<ArenaEvent> {
+  async *run(request: ArenaRunRequest, options: { signal?: AbortSignal; owner?: string } = {}): AsyncGenerator<ArenaEvent> {
     // Direct callers bypass route validation: fall back instead of throwing on
     // malformed requests (the store still rejects a blank title, never silently).
     const question = typeof request?.question === "string" ? request.question.replace(/\s+/g, " ").trim() : "";
@@ -207,8 +208,12 @@ export class ArenaService {
           dimension: typeof request?.dimension === "string" ? request.dimension : "framework",
           selections: Array.isArray(request?.selections) ? request.selections.length : 0,
         },
+        options.owner,
       ),
     );
+    // Columns inherit the run row's ownership scope: an explicit caller scope
+    // (thread turns) or the row's own id stamped by the store.
+    const owner = options.owner ?? (session?.owner !== undefined && session.owner !== "" ? session.owner : undefined);
     let eventsYielded = 0;
     let outlineDropped = 0;
     // Tracks whether the ledger row reached a terminal. A consumer that stops
@@ -221,7 +226,7 @@ export class ArenaService {
       const runner = await this.ensureRunner();
       const release = await runner.acquireSlot({ signal: options.signal });
       try {
-        for await (const event of runner.streamParallel(request, options)) {
+        for await (const event of runner.streamParallel(request, { signal: options.signal, owner })) {
           eventsYielded += 1;
           collected.push(boundedForOutline(event));
           // Tail retention (same policy as the runner's buckets): drop the oldest

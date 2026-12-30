@@ -115,6 +115,13 @@ export interface AgentRunSpec {
   /** Read-only session query port (absent = session_query stays placeholder). */
   sessions?: SessionQueryPort;
   /**
+   * Ownership scope of this execution, assigned by the run owner (arena run
+   * row, builder session, thread). session_query reads only rows stamped with
+   * it; absent, the tool refuses every action instead of exposing the global
+   * ledger.
+   */
+  owner?: string;
+  /**
    * Live ask_user channel (absent = ask_user stays headless record-and-defer).
    * Top-level only by default: nested runs deliberately do not inherit it,
    * because their events are consumed inside the parent and a question would
@@ -579,6 +586,7 @@ export async function* runAgentExecution(
         mcpPolicy: spec.config.mcp_policy,
         skillPolicy,
         sessions: spec.sessions,
+        owner: spec.owner,
         approvalMode: spec.config.approval_mode,
         sandboxMode: spec.config.sandbox_mode,
         askUser: subagentDepth === 0 || spec.propagateAskUser === true ? spec.askUser : undefined,

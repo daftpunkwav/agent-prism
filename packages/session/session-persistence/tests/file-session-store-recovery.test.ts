@@ -42,6 +42,33 @@ function record(id: string, overrides: Record<string, unknown> = {}) {
 }
 
 describe("FileSessionStore load tolerance", () => {
+  it("loads pre-ownership snapshots as unowned and keeps owners scoped", async () => {
+    const dir = tempDir();
+    try {
+      fs.writeFileSync(
+        path.join(dir, "sessions.json"),
+        JSON.stringify({
+          version: 1,
+          sessions: [
+            { record: record("legacy"), entries: [] },
+            { record: record("owned", { owner: "ws-a" }), entries: [] },
+          ],
+        }),
+        "utf-8",
+      );
+      const store = storeOver(dir);
+      // A legacy record has no owner field: it loads as "" and stays out of
+      // every execution scope, while operator listings still include it.
+      expect((await store.get("legacy"))?.owner).toBe("");
+      expect((await store.get("owned"))?.owner).toBe("ws-a");
+      expect((await store.list({ owner: "" })).map((entry) => entry.id)).toEqual(["legacy"]);
+      expect((await store.list({ owner: "ws-a" })).map((entry) => entry.id)).toEqual(["owned"]);
+      expect(await store.list({ owner: "ws-b" })).toEqual([]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("starts empty when the file is unreadable and warns", async () => {
     const dir = tempDir();
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});

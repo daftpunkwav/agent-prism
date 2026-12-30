@@ -15,6 +15,7 @@
  */
 
 import {
+  MAX_SESSION_OWNER_CHARS,
   SessionNotFoundError,
   SessionValidationError,
   type Clock,
@@ -40,7 +41,7 @@ import { persistedSessions, type PersistedSessionItem } from "./file-session-sto
 
 /** Op-log line variants (discriminated by `op`). */
 type SessionOp =
-  | { op: "create"; id: string; kind: SessionRecord["kind"]; title: string; metadata: SessionRecord["metadata"]; at: number }
+  | { op: "create"; id: string; kind: SessionRecord["kind"]; title: string; metadata: SessionRecord["metadata"]; owner?: string; at: number }
   | { op: "entry"; sessionId: string; seq: number; at: number; kind: SessionEntry["kind"]; content: string }
   | { op: "complete"; id: string; at: number; summary: string | null; metadata: SessionRecord["metadata"] }
   | { op: "fail"; id: string; at: number; reason: string }
@@ -179,8 +180,10 @@ export class JsonlSessionStore implements SessionStore {
         throw new SessionValidationError(`store holds the cap of ${MAX_SESSIONS_PER_STORE} sessions`);
       }
       const now = this.clock.now();
+      const id = this.idGenerator.next();
+      const owner = (input.owner ?? "").trim();
       const record: SessionRecord = {
-        id: this.idGenerator.next(),
+        id,
         kind: input.kind,
         title: title.slice(0, MAX_SESSION_TITLE_CHARS),
         status: "active",
@@ -189,10 +192,13 @@ export class JsonlSessionStore implements SessionStore {
         summary: null,
         metadata: { ...(input.metadata ?? {}) },
         entryCount: 0,
+        // An omitted owner stamps the new id: only the execution that created the
+        // row can know that scope, so the row never leaks to another execution.
+        owner: (owner === "" ? id : owner).slice(0, MAX_SESSION_OWNER_CHARS),
       };
       // Log first: a failed append leaves memory unchanged, and a crash after the
       // line lands is recovered by replay instead of persisting a memory-only write.
-      await this.append({ op: "create", id: record.id, kind: record.kind, title: record.title, metadata: record.metadata, at: now });
+      await this.append({ op: "create", id: record.id, kind: record.kind, title: record.title, metadata: record.metadata, owner: record.owner, at: now });
       this.records.set(record.id, record);
       this.entries.set(record.id, []);
       return { ...record };
@@ -306,7 +312,7 @@ export class JsonlSessionStore implements SessionStore {
     await this.ensureLoaded();
     const limit = filter.limit ?? MAX_SESSIONS_PER_STORE;
     return [...this.records.values()].reverse()
-      .filter((r) => (filter.kind === undefined || r.kind === filter.kind) && (filter.status === undefined || r.status === filter.status))
+      .filter((r) => (filter.kind === undefined || r.kind === filter.kind) && (filter.status === undefined || r.status === filter.status) && (filter.owner === undefined || r.owner === filter.owner))
       .sort((a, b) => b.createdAt - a.createdAt)
       .slice(0, Math.max(0, limit))
       .map((r) => ({ ...r }));
@@ -451,6 +457,7 @@ export class JsonlSessionStore implements SessionStore {
       // is rejected like any other corrupt line instead of poisoning record state.
       if (!isFiniteNumber(op.at)) return false;
       if (op.metadata !== undefined && op.metadata !== null && !isPlainObject(op.metadata)) return false;
+      if (op.owner !== undefined && typeof op.owner !== "string") return false;
       // The snapshot already holds this session. Applying create again would mark
       // it failed and drop entries the checkpoint had already saved.
       if (this.records.has(op.id)) return true;
@@ -467,6 +474,9 @@ export class JsonlSessionStore implements SessionStore {
         summary: null,
         metadata: replayMetadata(op.metadata),
         entryCount: 0,
+        // Legacy create lines carry no owner: "" keeps them out of every
+        // execution scope (fail-closed) while operator views still list them.
+        owner: typeof op.owner === "string" && op.owner.trim() !== "" ? op.owner.trim().slice(0, MAX_SESSION_OWNER_CHARS) : "",
       });
       this.entries.set(op.id, []);
       return true;

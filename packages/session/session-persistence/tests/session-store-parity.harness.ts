@@ -93,9 +93,35 @@ export function runSessionStoreParityTests(family: string, makeBackend: () => Se
           summary: "done",
           metadata: { selections: 2, winner: "A" },
           entryCount: 1,
+          // An omitted owner stamps the new id: unowned-by-caller rows stay out
+          // of every other execution's scope.
+          owner: created.id,
         });
         expect((await second.listEntries(created.id)).map((entry) => entry.content)).toEqual(["column A wins"]);
         expect(await second.list({ kind: "arena", status: "completed" })).toHaveLength(1);
+      } finally {
+        backend.dispose();
+      }
+    });
+
+    it("scopes listings by owner and persists the stamped scope", async () => {
+      const backend = makeBackend();
+      try {
+        const store = await backend.open();
+        const scoped = await store.create({ kind: "agent", title: "a", owner: "scope-a" });
+        const other = await store.create({ kind: "agent", title: "b", owner: "scope-b" });
+        const self = await store.create({ kind: "agent", title: "self" });
+        expect(scoped.owner).toBe("scope-a");
+        expect(other.owner).toBe("scope-b");
+        expect(self.owner).toBe(self.id);
+        expect((await store.list()).map((record) => record.id)).toEqual(expect.arrayContaining([scoped.id, other.id, self.id]));
+        expect((await store.list({ owner: "scope-a" })).map((record) => record.id)).toEqual([scoped.id]);
+        expect((await store.list({ owner: self.id })).map((record) => record.id)).toEqual([self.id]);
+        expect(await store.list({ owner: "scope-missing" })).toEqual([]);
+
+        const reopened = await backend.open();
+        expect((await reopened.list({ owner: "scope-b" })).map((record) => record.id)).toEqual([other.id]);
+        expect((await reopened.get(self.id))?.owner).toBe(self.id);
       } finally {
         backend.dispose();
       }

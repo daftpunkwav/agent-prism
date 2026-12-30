@@ -64,15 +64,18 @@ function fakeArena(script: ArenaEvent[], throwAfter?: Error): {
   arena: ArenaService;
   requests: ArenaRunRequest[];
   validations: Array<{ dimension: string; selections: readonly string[]; baseline: Record<string, unknown> }>;
+  owners: Array<string | undefined>;
 } {
   const requests: ArenaRunRequest[] = [];
   const validations: Array<{ dimension: string; selections: readonly string[]; baseline: Record<string, unknown> }> = [];
+  const owners: Array<string | undefined> = [];
   const arena = {
     assertBaselineReplayable(dimension: string, selections: readonly string[], baseline: Record<string, unknown>) {
       validations.push({ dimension, selections, baseline });
     },
-    async *run(request: ArenaRunRequest, _options: { signal?: AbortSignal } = {}) {
+    async *run(request: ArenaRunRequest, options: { signal?: AbortSignal; owner?: string } = {}) {
       requests.push(request);
+      owners.push(options.owner);
       const label = typeof request.baseline?.label === "string" ? request.baseline.label : "";
       for (const event of script) {
         yield { ...event, pipeline: label, workspace: event.workspace === "" ? label : event.workspace };
@@ -80,7 +83,7 @@ function fakeArena(script: ArenaEvent[], throwAfter?: Error): {
       if (throwAfter !== undefined) throw throwAfter;
     },
   } as unknown as ArenaService;
-  return { arena, requests, validations };
+  return { arena, requests, validations, owners };
 }
 
 function fakeWorkspaces(): ThreadWorkspaces & { clones: Array<[string, string]>; pinned: string[]; unpinned: string[] } {
@@ -126,6 +129,24 @@ async function drain(stream: AsyncGenerator<ArenaEvent>): Promise<ArenaEvent[]> 
 }
 
 describe("ThreadService.run (resume path)", () => {
+  it("stamps the thread id as the ownership scope of its ledger row and arena run", async () => {
+    const { arena, owners } = fakeArena([
+      { ...baseEvent("complete"), metrics: { success: true } as ArenaEvent["metrics"] },
+    ]);
+    const { service, sessions } = makeLedgerService(arena);
+    const view = service.create({ title: "t", config: CONFIG });
+
+    await drain(service.run(view.id, { question: "q" }));
+
+    // The thread id is shared by every turn: session_query stays inside the
+    // thread across the agent row and the inner arena run.
+    expect(owners[0]).toBe(view.id);
+    const rows = await sessions.listSessions();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ kind: "agent", owner: view.id, metadata: { threadId: view.id } });
+    expect(await sessions.listSessions({ owner: "other-thread" })).toEqual([]);
+  });
+
   it("replays history through column_sessions, pins the label, and commits the turn on success", async () => {
     const { arena, requests } = fakeArena([
       { ...baseEvent("thought"), content: "the final answer" },

@@ -10,6 +10,7 @@
  */
 
 import {
+  MAX_SESSION_OWNER_CHARS,
   SessionNotFoundError,
   SessionValidationError,
   type Clock,
@@ -80,8 +81,10 @@ export class InMemorySessionStore implements SessionStore {
       throw new SessionValidationError(`store holds the cap of ${MAX_SESSIONS_PER_STORE} sessions`);
     }
     const now = this.clock.now();
+    const id = this.idGenerator.next();
+    const owner = (input.owner ?? "").trim();
     const record: SessionRecord = {
-      id: this.idGenerator.next(),
+      id,
       kind: input.kind,
       title: title.slice(0, MAX_SESSION_TITLE_CHARS),
       status: "active",
@@ -90,6 +93,9 @@ export class InMemorySessionStore implements SessionStore {
       summary: null,
       metadata: { ...(input.metadata ?? {}) },
       entryCount: 0,
+      // An omitted owner stamps the new id: only the execution that created the
+      // row can know that scope, so the row never leaks to another execution.
+      owner: (owner === "" ? id : owner).slice(0, MAX_SESSION_OWNER_CHARS),
     };
     this.records.set(record.id, record);
     this.entries.set(record.id, []);
@@ -172,7 +178,7 @@ export class InMemorySessionStore implements SessionStore {
     const limit = filter.limit ?? MAX_SESSIONS_PER_STORE;
     // Reverse insertion order first: the stable sort keeps newest-inserted first on timestamp ties.
     return [...this.records.values()].reverse()
-      .filter((r) => (filter.kind === undefined || r.kind === filter.kind) && (filter.status === undefined || r.status === filter.status))
+      .filter((r) => (filter.kind === undefined || r.kind === filter.kind) && (filter.status === undefined || r.status === filter.status) && (filter.owner === undefined || r.owner === filter.owner))
       .sort((a, b) => b.createdAt - a.createdAt)
       .slice(0, Math.max(0, limit))
       .map((r) => ({ ...r }));

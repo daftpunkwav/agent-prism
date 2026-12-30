@@ -68,4 +68,20 @@ describe("SessionService", () => {
     expect(await service.listSessions({ kind: "agent", status: "failed" })).toHaveLength(1);
     expect(await service.listSessions({ status: "active" })).toHaveLength(1);
   });
+
+  it("stamps owners at creation and filters listings by owner", async () => {
+    const service = testService();
+    const owned = await service.startSession("agent", "owned", { threadId: "t1" }, "scope-a");
+    const other = await service.startSession("agent", "other", undefined, "scope-b");
+    const self = await service.startSession("arena", "self");
+    expect(owned.owner).toBe("scope-a");
+    expect(other.owner).toBe("scope-b");
+    // An omitted owner stamps the new id: the row never matches another scope.
+    expect(self.owner).toBe(self.id);
+    expect((await service.listSessions({ owner: "scope-a" })).map((record) => record.id)).toEqual([owned.id]);
+    expect((await service.listSessions({ owner: self.id })).map((record) => record.id)).toEqual([self.id]);
+    expect(await service.listSessions({ owner: "scope-missing" })).toEqual([]);
+    // Operator listings without an owner still see every scope.
+    expect((await service.listSessions()).map((record) => record.id)).toEqual([self.id, other.id, owned.id]);
+  });
 });

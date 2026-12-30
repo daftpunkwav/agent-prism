@@ -46,6 +46,39 @@ describe("ArenaService.run contract", () => {
     expect(records).toHaveLength(1);
     expect(records[0]?.status).toBe("completed");
     expect(records[0]?.metadata).toMatchObject({ eventsYielded: 2 });
+    // The row and its columns share one ownership scope (the row id here).
+    expect(records[0]?.owner).toBe(records[0]?.id);
+    expect(runner.streamParallel).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ owner: records[0]?.id }),
+    );
+  });
+
+  it("forwards an explicit ownership scope to the ledger row and every column", async () => {
+    const runner = mockRunner();
+    runner.acquireSlot = vi.fn().mockResolvedValue(() => {});
+    async function* fakeStream() {
+      yield { type: "complete", pipeline: "p", turn: 0, agentId: "a", runId: "r", timestamp: 2 };
+    }
+    runner.streamParallel = vi.fn().mockReturnValue(fakeStream());
+    const store = mockSessions();
+    const service = new ArenaService({
+      router: mockRouter() as any,
+      runnerFactory: async () => runner as any,
+      answerJudge: mockAnswerJudge(),
+      sessions: new SessionService({ store }),
+    });
+    const events = [];
+    for await (const event of service.run({} as any, { owner: "thread-1" })) {
+      events.push(event);
+    }
+    expect(events).toHaveLength(1);
+    const records = await store.list();
+    expect(records[0]?.owner).toBe("thread-1");
+    expect(runner.streamParallel).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ owner: "thread-1" }),
+    );
   });
 
   it("still releases the concurrency slot when the stream throws", async () => {

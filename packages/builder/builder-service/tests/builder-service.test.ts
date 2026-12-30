@@ -613,6 +613,9 @@ describe("BuilderService execution ledger", () => {
     expect(listed[0]).toMatchObject({ status: "completed", title: "hello" });
     expect(listed[0]?.summary).toContain("Hello from fake");
     expect(listed[0]?.metadata).toMatchObject({ builderSession: view.id, turn: 1 });
+    // The builder session is the ownership scope for its agent ledger reads.
+    expect(listed[0]?.owner).toBe(view.id);
+    expect(await sessions.listSessions({ kind: "builder", owner: "other-session" })).toEqual([]);
   });
 
   it("records failed turns without breaking the turn flow", async () => {

@@ -181,7 +181,7 @@ export class ArenaRunner {
 
   async *streamParallel(
     request: ArenaRunRequest,
-    options: { signal?: AbortSignal } = {},
+    options: { signal?: AbortSignal; owner?: string } = {},
   ): AsyncGenerator<ArenaEvent> {
     let configs: PipelineConfig[];
     try {
@@ -217,7 +217,7 @@ export class ArenaRunner {
       console.warn(`[arena-runner] run log init failed (logs disabled): ${error instanceof Error ? error.message : String(error)}`);
     }
     const workers = configs.map((config) =>
-      this.spawnWorker(config, request, channel, runId, internalAbort.signal, request.interactive === true, logs),
+      this.spawnWorker(config, request, channel, runId, internalAbort.signal, request.interactive === true, logs, options.owner),
     );
 
     try {
@@ -369,6 +369,7 @@ export class ArenaRunner {
     signal: AbortSignal,
     interactive: boolean,
     logs: RunTraceLogs | null,
+    owner: string | undefined,
   ): WorkerHandle {
     const handle: WorkerHandle = { done: false, finished: Promise.resolve() };
     handle.finished = (async () => {
@@ -461,6 +462,8 @@ export class ArenaRunner {
             attachments: request.attachments,
             mcpServers: this.deps.mcpServers,
             sessions: this.deps.sessionsQuery,
+            // Ownership scope for agent-scoped ledger reads (session_query).
+            owner,
             contextTuning: this.deps.contextTuning,
             toolTuning: this.deps.toolTuning,
             harnessMaxRetries: this.deps.harnessMaxRetries,
