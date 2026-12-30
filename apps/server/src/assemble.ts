@@ -156,6 +156,19 @@ export function buildColumnCallbacks(
   ];
 }
 
+/** Shared delegation/fetch tuning bag passed to arena and builder runs. The
+ * runtime knob store mutates it in place on settings saves (hot apply); the
+ * inferred structural shape matches AgentToolTuning without importing the agent
+ * package here. */
+function buildToolTuning(settings: Settings) {
+  return {
+    subagentMaxSteps: settings.toolSubagentMaxSteps,
+    ralphMaxRounds: settings.toolRalphMaxRounds,
+    mcpFetchTimeoutMs: settings.mcpFetchTimeoutMs,
+    modelFetchAllowLoopback: settings.modelFetchAllowLoopback,
+  };
+}
+
 /**
  * Assembles the full server host. Fail-fast when required capability seams have
  * zero registered options, or when no driver is available.
@@ -425,20 +438,7 @@ export async function assemble(): Promise<RuntimeComponents> {
   // loop looks the cap up as maxRetries[level], so "selfEvolve" here would be
   // silently ignored (see harnessRetryCaps).
   const harnessMaxRetries: Partial<Record<HarnessLevel, number>> = {};
-  // Shared delegation/fetch tuning object: the knob store mutates it in place so
-  // settings saves reach the next run without a restart.
-  // Structural AgentToolTuning (agent package dep deliberately avoided here).
-  const toolTuning: {
-    subagentMaxSteps: number;
-    ralphMaxRounds: number;
-    mcpFetchTimeoutMs: number;
-    modelFetchAllowLoopback: boolean;
-  } = {
-    subagentMaxSteps: settings.toolSubagentMaxSteps,
-    ralphMaxRounds: settings.toolRalphMaxRounds,
-    mcpFetchTimeoutMs: settings.mcpFetchTimeoutMs,
-    modelFetchAllowLoopback: settings.modelFetchAllowLoopback,
-  };
+  const toolTuning = buildToolTuning(settings);
   const runtimeKnobsStore = new RuntimeKnobsStore(
     new AtomicJsonFile(RUNTIME_KNOBS_PATH),
     defaultRuntimeKnobs(settings),
