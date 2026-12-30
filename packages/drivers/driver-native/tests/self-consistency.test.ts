@@ -151,6 +151,24 @@ describe("NativeDriver self_consistency", () => {
     }
   });
 
+  it("fails when every attempt exhausts its budget without finishing", async () => {
+    vi.stubEnv("ARENA_SELF_CONSISTENCY_N", "2");
+    try {
+      const llm = scriptedToolCallsLlm();
+      const config = PipelineConfigSchema.parse({ label: "col", harness: "bare", max_steps: 1, reasoning: "self_consistency" });
+      const ctx = contextWith(llm, "self_consistency");
+      ctx.config = config;
+      (ctx.tools.names as Set<string>).add("read");
+      const events = await collect(new NativeDriver(), ctx);
+      expect(events.some((event) => event.type === "error" && event.message.includes("step budget exhausted"))).toBe(true);
+      const complete = events.find((event) => event.type === "complete");
+      expect(complete?.metrics?.steps).toBe(2);
+      expect(complete?.metrics?.success).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("keeps react mode on the single-run path", async () => {
     const events = await collect(new NativeDriver(), contextWith(stubLlm(["only answer"]), "react"));
     expect(events.filter((event) => event.type === "reflect")).toHaveLength(0);
@@ -165,3 +183,15 @@ describe("NativeDriver self_consistency", () => {
     expect(banner?.content).toContain("max_steps=8");
   });
 });
+
+/** Scripted LLM: every call asks for the same read tool, so only a cap can stop it. */
+function scriptedToolCallsLlm(): LlmAdapter {
+  return {
+    async invoke(): Promise<LlmInvokeResult> {
+      return { text: "", toolCalls: [] };
+    },
+    async *stream(): AsyncGenerator<LlmStreamPart> {
+      yield { toolCalls: [{ id: "c1", name: "read", args: {} }] };
+    },
+  };
+}

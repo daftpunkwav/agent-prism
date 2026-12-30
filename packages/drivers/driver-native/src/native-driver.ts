@@ -26,7 +26,7 @@ import {
 } from "@agentprism/harness";
 import { afterLlm, createReasoningState, isFinished } from "./reasoning-state.js";
 import { runSelfConsistencyLoop } from "./self-consistency.js";
-import { eventOf, formatCapabilityPluginIds, stepBudgetFor, totWidth } from "@agentprism/driver-run-support";
+import { eventOf, formatCapabilityPluginIds, StepBudgetExhaustedError, stepBudgetFor, totWidth } from "@agentprism/driver-run-support";
 import { collectPriorToolNames, executeToolCalls, isToolBatchMessage } from "./tool-batch.js";
 import { streamLlmTurn } from "./stream-turn.js";
 
@@ -60,7 +60,7 @@ export class NativeDriver implements AgentDriver {
       yield arenaErrorEvent({
         pipeline: label,
         workspace: workspaceName,
-        message: sanitizeErrorMessage(error),
+        message: error instanceof StepBudgetExhaustedError ? error.message : sanitizeErrorMessage(error),
         turn: context.turn,
         timestamp: context.clock.now(),
         agentId: context.identity.agentId,
@@ -122,7 +122,7 @@ export class NativeDriver implements AgentDriver {
     if (config.reasoning === "self_consistency") {
       // N independent react attempts (fresh message lists) then a majority vote;
       // the complete/metrics tail below is shared with the single-run path.
-      yield* runSelfConsistencyLoop({
+      const budgetExhausted = yield* runSelfConsistencyLoop({
         context,
         system,
         user,
@@ -132,6 +132,7 @@ export class NativeDriver implements AgentDriver {
         retrieveSnippets,
         toolDefinitions,
       });
+      if (budgetExhausted) throw new StepBudgetExhaustedError(config.max_steps);
     } else {
       while (stats.turns < maxSteps && !isFinished(reasoning)) {
         let response: LlmAssistantMessage | null = null;
@@ -167,6 +168,9 @@ export class NativeDriver implements AgentDriver {
           }
         }
         afterLlm(reasoning, response, true);
+      }
+      if (!isFinished(reasoning) && stats.turns >= maxSteps) {
+        throw new StepBudgetExhaustedError(config.max_steps);
       }
     }
 
