@@ -13,6 +13,7 @@ export {
   REVIEWER_INSTRUCTION,
   isTerminationMessage,
   parseSpeakerSelection,
+  parseSpeakerSelectionStrict,
   speakerSelectionPrompt,
   type GroupChatSpeaker,
 } from "./group-chat.js";

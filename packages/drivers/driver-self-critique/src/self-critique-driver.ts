@@ -37,7 +37,15 @@ import {
   type AgentExecutionContext,
 } from "@agentprism/harness";
 import { buildMetrics } from "@agentprism/telemetry";
-import { collectPriorToolNames, executeToolCalls, isToolBatchMessage, eventOf, formatCapabilityPluginIds, stepBudgetFor } from "@agentprism/driver-run-support";
+import {
+  collectPriorToolNames,
+  executeToolCalls,
+  isToolBatchMessage,
+  eventOf,
+  formatCapabilityPluginIds,
+  StepBudgetExhaustedError,
+  stepBudgetFor,
+} from "@agentprism/driver-run-support";
 import { CRITIC_INSTRUCTION, criticRedirect } from "./prompts.js";
 
 /** Critic verdict: numeric progress score plus a one-line next action. */
@@ -96,7 +104,9 @@ async function criticPass(
   context: AgentExecutionContext,
   messages: LlmMessage[],
   retrieveSnippets: (query: string) => string,
-): Promise<CriticVerdict | null> {
+  stats: { step: number; turns: number; toolCalls: number },
+  maxSteps: number,
+): Promise<CriticVerdict> {
   const prepared = applyContextPipeline(
     [
       ...messages,
@@ -108,17 +118,19 @@ async function criticPass(
     context.config.context,
     { retrieveSnippets, analytics: context.contextAnalytics, ...context.contextTuning },
   );
-  try {
-    const result = await context.llm.invoke(prepared, { signal: context.signal });
-    // The header contract: every critic call lands in the token ledger like the
-    // streamed executor turns (it spends real tokens; steps stay executor-only,
-    // matching the platform rule that critic passes do not consume the step budget).
-    recordAdapterUsage(result.usage, context.tracker);
-    return parseCriticVerdict(result.text);
-  } catch (error) {
-    if ((error as Error)?.name === "AbortError") throw error;
-    return null;
+  if (stats.turns >= maxSteps) throw new StepBudgetExhaustedError(context.config.max_steps);
+  stats.turns += 1;
+  const result = await context.llm.invoke(prepared, { signal: context.signal });
+  // Every critic call is a real model call: it lands in the token ledger and
+  // consumes a step slot like every other LLM turn.
+  recordAdapterUsage(result.usage, context.tracker);
+  const verdict = parseCriticVerdict(result.text);
+  if (verdict === null) {
+    const error = new Error("critic returned a malformed verdict");
+    error.name = "CriticResponseError";
+    throw error;
   }
+  return verdict;
 }
 
 /** Self-Critique driver: ReAct executor with a per-batch numeric critic. */
@@ -147,7 +159,7 @@ export class SelfCritiqueDriver implements AgentDriver {
       yield arenaErrorEvent({
         pipeline: label,
         workspace: workspaceName,
-        message: sanitizeErrorMessage(error),
+        message: error instanceof StepBudgetExhaustedError ? error.message : sanitizeErrorMessage(error),
         turn: context.turn,
         timestamp: context.clock.now(),
         agentId: context.identity.agentId,
@@ -203,6 +215,7 @@ export class SelfCritiqueDriver implements AgentDriver {
     const maxSteps = stepBudgetFor(config.max_steps);
     const maxRedirects = criticBudgetFor(config.reasoning);
     let redirects = 0;
+    let finishedNaturally = false;
 
     while (stats.turns < maxSteps) {
       const prepared = applyContextPipeline(messages, config.context, {
@@ -239,15 +252,15 @@ export class SelfCritiqueDriver implements AgentDriver {
 
       if ((response.toolCalls ?? []).length === 0) {
         // Tool-free turn: critic decides whether the run is done or drifting.
-        const verdict = await criticPass(context, messages, retrieveSnippets);
-        if (verdict === null || verdict.done || verdict.score >= CRITIC_REDIRECT_BELOW) {
-          if (verdict !== null) {
-            yield eventOf({ type: "reflect", pipeline: label, step: streamStep, content: `[Critic score ${verdict.score}] ${verdict.note}`, workspace: workspaceName });
-          }
+        const verdict = await criticPass(context, messages, retrieveSnippets, stats, maxSteps);
+        if (verdict.done || verdict.score >= CRITIC_REDIRECT_BELOW) {
+          yield eventOf({ type: "reflect", pipeline: label, step: streamStep, content: `[Critic score ${verdict.score}] ${verdict.note}`, workspace: workspaceName });
+          finishedNaturally = true;
           break;
         }
         if (redirects >= maxRedirects) {
           yield eventOf({ type: "reflect", pipeline: label, step: streamStep, content: `[Critic score ${verdict.score}] redirect budget spent; stopping. ${verdict.note}`, workspace: workspaceName });
+          finishedNaturally = true;
           break;
         }
         redirects += 1;
@@ -264,8 +277,7 @@ export class SelfCritiqueDriver implements AgentDriver {
       }
 
       // Per-batch critic: score the batch, redirect only on low scores with budget left.
-      const verdict = await criticPass(context, messages, retrieveSnippets);
-      if (verdict === null) continue;
+      const verdict = await criticPass(context, messages, retrieveSnippets, stats, maxSteps);
       yield eventOf({ type: "reflect", pipeline: label, step: stats.step, content: `[Critic score ${verdict.score}] ${verdict.note}`, workspace: workspaceName });
       if (verdict.score < CRITIC_REDIRECT_BELOW && redirects < maxRedirects && !verdict.done) {
         redirects += 1;
@@ -273,6 +285,9 @@ export class SelfCritiqueDriver implements AgentDriver {
         messages.push({ role: "user", content: redirect });
         yield eventOf({ type: "reflect", pipeline: label, step: stats.step, content: redirect, workspace: workspaceName });
       }
+    }
+    if (!finishedNaturally && stats.turns >= maxSteps) {
+      throw new StepBudgetExhaustedError(config.max_steps);
     }
 
     yield completeEvent({

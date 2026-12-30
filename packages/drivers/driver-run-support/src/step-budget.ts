@@ -26,3 +26,19 @@ export function stepBudgetFor(maxSteps: number): number {
   if (maxSteps < 0) return Number.POSITIVE_INFINITY;
   return Math.max(1, Math.trunc(maxSteps));
 }
+
+/**
+ * Raised when a driver stops because the configured step budget is spent while
+ * the run still needs another model call. Drivers converge it into an error
+ * event plus an unsuccessful complete, matching the SDK-first backends.
+ */
+export class StepBudgetExhaustedError extends Error {
+  /** Configured max_steps value, kept for callers that build their own message. */
+  readonly maxSteps: number;
+
+  constructor(maxSteps: number) {
+    super(Number.isFinite(maxSteps) ? `step budget exhausted (max_steps=${maxSteps})` : "step budget exhausted");
+    this.name = "StepBudgetExhaustedError";
+    this.maxSteps = maxSteps;
+  }
+}

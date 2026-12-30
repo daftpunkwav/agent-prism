@@ -42,13 +42,14 @@ import {
   formatCapabilityPluginIds,
   probeFrameworkRuntime,
   runtimeFromEnv,
+  StepBudgetExhaustedError,
   stepBudgetFor,
 } from "@agentprism/driver-run-support";
 import { runAutogenFrameworkBridge, bootstrapScriptPath } from "./autogen-bridge.js";
 import {
   CODER_INSTRUCTION,
   isTerminationMessage,
-  parseSpeakerSelection,
+  parseSpeakerSelectionStrict,
   REVIEWER_INSTRUCTION,
   speakerSelectionPrompt,
   type GroupChatSpeaker,
@@ -107,23 +108,21 @@ async function* selectSpeaker(
   stats.turns += 1;
   const selectionStep = stats.step;
   yield eventOf({ type: "step_start", pipeline: label, step: selectionStep, content: "", workspace: workspaceName });
-  let text = "";
-  try {
-    const prepared = applyContextPipeline(
-      [...messages, { role: "user", content: speakerSelectionPrompt(lastSpeaker) }],
-      config.context,
-      { retrieveSnippets, analytics: context.contextAnalytics, ...context.contextTuning },
-    );
-    const result = await context.llm.invoke(prepared, { signal: context.signal });
-    text = result.text;
-    // The header contract: every model call lands in the token ledger, the
-    // selection call included (it consumes a step slot and real tokens).
-    recordAdapterUsage(result.usage, context.tracker);
-  } catch (error) {
-    if ((error as Error)?.name === "AbortError") throw error;
-    text = "";
+  const prepared = applyContextPipeline(
+    [...messages, { role: "user", content: speakerSelectionPrompt(lastSpeaker) }],
+    config.context,
+    { retrieveSnippets, analytics: context.contextAnalytics, ...context.contextTuning },
+  );
+  const result = await context.llm.invoke(prepared, { signal: context.signal });
+  // The header contract: every model call lands in the token ledger, the
+  // selection call included (it consumes a step slot and real tokens).
+  recordAdapterUsage(result.usage, context.tracker);
+  const speaker = parseSpeakerSelectionStrict(result.text);
+  if (speaker === null) {
+    const error = new Error("speaker selection reply did not name a participant");
+    error.name = "SpeakerSelectionError";
+    throw error;
   }
-  const speaker = parseSpeakerSelection(text);
   yield eventOf({
     type: "reflect",
     pipeline: label,
@@ -262,19 +261,26 @@ export class AutogenDriver implements AgentDriver {
     // False while the coder's last speech precedes a pending tool result —
     // only a coder turn without tool calls leaves a fresh final answer.
     let coderAnswerFresh = false;
+    let budgetExhausted = false;
 
     try {
       // Per-call budget granularity: the selection call and the speaker turn
       // each get their own slot check, so a round never overruns max_steps.
       while (!terminated) {
-        if (stats.turns >= maxSteps) break;
+        if (stats.turns >= maxSteps) {
+          budgetExhausted = true;
+          break;
+        }
         const speaker: GroupChatSpeaker = yield* selectSpeaker(context, messages, stats, retrieveSnippets, lastSpeaker);
         // Reviewer budget exhausted: the coder continues (bounded so a chatty
         // reviewer cannot consume the whole round budget).
         const effective: GroupChatSpeaker =
           speaker === "reviewer" && reviewerRoundsLeft <= 0 ? "coder" : speaker;
         lastSpeaker = effective;
-        if (stats.turns >= maxSteps) break;
+        if (stats.turns >= maxSteps) {
+          budgetExhausted = true;
+          break;
+        }
 
         if (effective === "reviewer") {
           reviewerRoundsLeft -= 1;
@@ -332,6 +338,7 @@ export class AutogenDriver implements AgentDriver {
           if (coderAnswerFresh && reviewerRoundsLeft <= 0) break;
         }
       }
+      if (budgetExhausted) throw new StepBudgetExhaustedError(config.max_steps);
 
       yield completeEvent({
         pipeline: label,
@@ -358,7 +365,7 @@ export class AutogenDriver implements AgentDriver {
       yield arenaErrorEvent({
         pipeline: label,
         workspace: workspaceName,
-        message: sanitizeErrorMessage(error),
+        message: error instanceof StepBudgetExhaustedError ? error.message : sanitizeErrorMessage(error),
         turn: context.turn,
         timestamp: context.clock.now(),
         agentId: context.identity.agentId,

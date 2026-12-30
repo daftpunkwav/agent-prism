@@ -42,6 +42,7 @@ import {
   formatCapabilityPluginIds,
   probeFrameworkRuntime,
   runtimeFromEnv,
+  StepBudgetExhaustedError,
   stepBudgetFor,
 } from "@agentprism/driver-run-support";
 import { bootstrapScriptPath, runCrewaiFrameworkBridge } from "./crewai-bridge.js";
@@ -147,6 +148,8 @@ interface WorkerOutcome {
   text: string;
   /** False when the worker finished the pass without calling tools. */
   usedTools: boolean;
+  /** True when the per-call step budget cut off a pass this turn still needed. */
+  budgetExhausted: boolean;
 }
 
 /**
@@ -169,11 +172,11 @@ async function* runWorker(
     if (isAssistantMessage(item)) response = item;
     else yield item;
   }
-  if (response === null) return { text: "", usedTools: false };
+  if (response === null) return { text: "", usedTools: false, budgetExhausted: false };
   const priorToolNames = collectPriorToolNames(messages);
   messages.push(response);
   if ((response.toolCalls ?? []).length === 0) {
-    return { text: response.content, usedTools: false };
+    return { text: response.content, usedTools: false, budgetExhausted: false };
   }
   for await (const item of executeToolCalls(context, response, question, priorToolNames, stats)) {
     if (isToolMessage(item)) messages.push(item);
@@ -181,14 +184,14 @@ async function* runWorker(
   }
   // Tool rounds continue with one result-consuming pass — but only within budget.
   if (stats.turns >= maxSteps) {
-    return { text: response.content, usedTools: true };
+    return { text: response.content, usedTools: true, budgetExhausted: true };
   }
   let followUp: LlmAssistantMessage | null = null;
   for await (const item of streamWorkerTurn(context, messages, stats, retrieveSnippets, toolDefinitions, TOOL_RESULTS_CONTINUE_NOTE)) {
     if (isAssistantMessage(item)) followUp = item;
     else yield item;
   }
-  if (followUp === null) return { text: response.content, usedTools: true };
+  if (followUp === null) return { text: response.content, usedTools: true, budgetExhausted: false };
   // The follow-up batch's prior calls include the first response and its tool
   // results (not the follow-up's own calls); refresh before pushing it.
   const followUpPriorToolNames = collectPriorToolNames(messages);
@@ -202,7 +205,7 @@ async function* runWorker(
       else yield item;
     }
   }
-  return { text: followUp.content, usedTools: true };
+  return { text: followUp.content, usedTools: true, budgetExhausted: stats.turns >= maxSteps };
 }
 
 /** Runs one manager delegation call (hierarchical process); yields events, returns the raw reply. */
@@ -217,27 +220,21 @@ async function* runManagerCall(
   stats.turns += 1;
   const step = stats.step;
   yield eventOf({ type: "step_start", pipeline: config.label, step, content: "", workspace: workspace.name });
-  let text = "";
-  try {
-    const prepared = applyContextPipeline(
-      [...messages, { role: "user", content: MANAGER_INSTRUCTION }],
-      config.context,
-      { retrieveSnippets, analytics: context.contextAnalytics, ...context.contextTuning },
-    );
-    const result = await context.llm.invoke(prepared, { signal: context.signal });
-    text = result.text;
-    // The header contract: every model call lands in the token ledger, the
-    // manager delegation call included (it consumes a step slot and real tokens).
-    recordAdapterUsage(result.usage, context.tracker);
-  } catch (error) {
-    if ((error as Error)?.name === "AbortError") throw error;
-    text = "";
-  }
+  const prepared = applyContextPipeline(
+    [...messages, { role: "user", content: MANAGER_INSTRUCTION }],
+    config.context,
+    { retrieveSnippets, analytics: context.contextAnalytics, ...context.contextTuning },
+  );
+  const result = await context.llm.invoke(prepared, { signal: context.signal });
+  const text = result.text;
+  // The header contract: every model call lands in the token ledger, the
+  // manager delegation call included (it consumes a step slot and real tokens).
+  recordAdapterUsage(result.usage, context.tracker);
   yield eventOf({
     type: "reflect",
     pipeline: config.label,
     step,
-    content: `[CrewAI manager] ${text.trim() === "" ? "(no reply — falling back to the reviewer)" : text.trim().slice(0, 300)}`,
+    content: `[CrewAI manager] ${text.trim().slice(0, 300)}`,
     workspace: workspace.name,
   });
   return text;
@@ -313,9 +310,11 @@ export class CrewAIDriver implements AgentDriver {
     const maxSteps = stepBudgetFor(config.max_steps);
     const messages: LlmMessage[] = buildInitialMessages(system, user, history);
     const taskTurnCap = taskTurnCapFor(config.reasoning);
+    let budgetExhausted = false;
 
     try {
       if (process === "sequential") {
+        let tasksCompleted = 0;
         for (let index = 0; index < SEQUENTIAL_TASKS.length && stats.turns < maxSteps; index += 1) {
           const task = SEQUENTIAL_TASKS[index] as (typeof SEQUENTIAL_TASKS)[number];
           const role = roleByKey(task.role);
@@ -327,12 +326,26 @@ export class CrewAIDriver implements AgentDriver {
             workspace: workspaceName,
           });
           let output = "";
+          let taskBudgetExhausted = false;
+          let taskFinished = false;
           for (let turn = 0; turn < taskTurnCap && stats.turns < maxSteps; turn += 1) {
-            const { text, usedTools } = yield* runWorker(context, messages, stats, retrieveSnippets, toolDefinitions, question, maxSteps, roleInstruction(role, task.task, task.expectedOutput));
-            output = text;
+            const outcome = yield* runWorker(context, messages, stats, retrieveSnippets, toolDefinitions, question, maxSteps, roleInstruction(role, task.task, task.expectedOutput));
+            output = outcome.text;
+            if (outcome.budgetExhausted) {
+              taskBudgetExhausted = true;
+              break;
+            }
             // A tool-free worker pass completes the task's expected output.
-            if (!usedTools) break;
+            if (!outcome.usedTools) {
+              taskFinished = true;
+              break;
+            }
           }
+          if (taskBudgetExhausted || (!taskFinished && stats.turns >= maxSteps)) {
+            budgetExhausted = true;
+            break;
+          }
+          tasksCompleted += 1;
           if (output !== "") {
             messages.push({ role: "user", content: taskOutputNote(role.role, output) });
             yield eventOf({
@@ -344,6 +357,7 @@ export class CrewAIDriver implements AgentDriver {
             });
           }
         }
+        if (tasksCompleted < SEQUENTIAL_TASKS.length) budgetExhausted = true;
       } else {
         // Hierarchical: the manager delegates one member per round; CREW_COMPLETE
         // or the step budget ends the crew, then the reviewer wraps up. The round
@@ -352,40 +366,58 @@ export class CrewAIDriver implements AgentDriver {
         // never declares completion.
         const managerRoundCap = CREW_ROLES.length * taskTurnCap;
         let lastRole: CrewRole["key"] = "researcher";
+        let managerCompleted = false;
         for (let round = 0; round < managerRoundCap && stats.turns < maxSteps; round += 1) {
           const managerReply = yield* runManagerCall(context, messages, stats, retrieveSnippets);
           const assignment = parseManagerAssignment(managerReply);
           if (assignment === null) {
-            // Unparsable manager reply: leave the wrap-up to the post-loop
-            // reviewer pass instead of trusting a garbled delegation.
-            break;
+            const error = new Error("manager reply was not a valid delegation or completion");
+            error.name = "ManagerResponseError";
+            throw error;
           }
           const role = roleByKey(assignment.role);
           lastRole = role.key;
           if (assignment.complete) {
             // The manager declared completion; the reviewer still verifies the
             // work and produces the final answer (the pipeline's closing pass).
-            const reviewer = roleByKey("reviewer");
-            if (stats.turns < maxSteps) {
-              yield* runWorker(context, messages, stats, retrieveSnippets, toolDefinitions, question, maxSteps, roleInstruction(reviewer, MANAGER_DONE_TASK, CREW_VERIFY_EXPECTED));
+            if (stats.turns >= maxSteps) {
+              budgetExhausted = true;
+              break;
             }
+            const reviewer = roleByKey("reviewer");
+            const outcome = yield* runWorker(context, messages, stats, retrieveSnippets, toolDefinitions, question, maxSteps, roleInstruction(reviewer, MANAGER_DONE_TASK, CREW_VERIFY_EXPECTED));
+            if (outcome.budgetExhausted) budgetExhausted = true;
             // The reviewer already ran as the closing pass; the post-loop
             // fallback must not run it a second time.
             lastRole = "reviewer";
+            managerCompleted = !budgetExhausted;
             break;
           }
-          if (stats.turns < maxSteps) {
-            const { text } = yield* runWorker(context, messages, stats, retrieveSnippets, toolDefinitions, question, maxSteps, roleInstruction(role, assignment.task, CREW_PROGRESS_EXPECTED));
-            if (text !== "") {
-              messages.push({ role: "user", content: workerReportsNote(role.role, text) });
-            }
+          if (stats.turns >= maxSteps) {
+            budgetExhausted = true;
+            break;
+          }
+          const outcome = yield* runWorker(context, messages, stats, retrieveSnippets, toolDefinitions, question, maxSteps, roleInstruction(role, assignment.task, CREW_PROGRESS_EXPECTED));
+          if (outcome.budgetExhausted) {
+            budgetExhausted = true;
+            break;
+          }
+          if (outcome.text !== "") {
+            messages.push({ role: "user", content: workerReportsNote(role.role, outcome.text) });
           }
         }
-        if (lastRole !== "reviewer" && stats.turns < maxSteps) {
-          const reviewer = roleByKey("reviewer");
-          yield* runWorker(context, messages, stats, retrieveSnippets, toolDefinitions, question, maxSteps, roleInstruction(reviewer, CREW_FINAL_TASK, CREW_VERIFY_EXPECTED));
+        if (!managerCompleted && stats.turns >= maxSteps) budgetExhausted = true;
+        if (!budgetExhausted && lastRole !== "reviewer") {
+          if (stats.turns >= maxSteps) {
+            budgetExhausted = true;
+          } else {
+            const reviewer = roleByKey("reviewer");
+            const outcome = yield* runWorker(context, messages, stats, retrieveSnippets, toolDefinitions, question, maxSteps, roleInstruction(reviewer, CREW_FINAL_TASK, CREW_VERIFY_EXPECTED));
+            if (outcome.budgetExhausted) budgetExhausted = true;
+          }
         }
       }
+      if (budgetExhausted) throw new StepBudgetExhaustedError(config.max_steps);
 
       yield completeEvent({
         pipeline: label,
@@ -412,7 +444,7 @@ export class CrewAIDriver implements AgentDriver {
       yield arenaErrorEvent({
         pipeline: label,
         workspace: workspaceName,
-        message: sanitizeErrorMessage(error),
+        message: error instanceof StepBudgetExhaustedError ? error.message : sanitizeErrorMessage(error),
         turn: context.turn,
         timestamp: context.clock.now(),
         agentId: context.identity.agentId,

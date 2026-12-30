@@ -6,7 +6,7 @@
  * - Pin the positive-integer clamp, the negative-sentinel unbounded cap, and the NaN fallback
  */
 import { describe, expect, it } from "vitest";
-import { stepBudgetFor } from "../src/step-budget.js";
+import { StepBudgetExhaustedError, stepBudgetFor } from "../src/step-budget.js";
 
 describe("stepBudgetFor", () => {
   it("clamps finite budgets to at least one turn", () => {
@@ -23,5 +23,17 @@ describe("stepBudgetFor", () => {
   it("never returns a cap that skips the loop outright", () => {
     expect(stepBudgetFor(Number.NaN)).toBe(1);
     expect(stepBudgetFor(Number.POSITIVE_INFINITY)).toBe(1);
+  });
+});
+
+describe("StepBudgetExhaustedError", () => {
+  it("names the configured finite budget without exposing caller details", () => {
+    const finite = new StepBudgetExhaustedError(5);
+    expect(finite.name).toBe("StepBudgetExhaustedError");
+    expect(finite.message).toBe("step budget exhausted (max_steps=5)");
+    expect(finite.maxSteps).toBe(5);
+
+    const unbounded = new StepBudgetExhaustedError(Number.POSITIVE_INFINITY);
+    expect(unbounded.message).toBe("step budget exhausted");
   });
 });
