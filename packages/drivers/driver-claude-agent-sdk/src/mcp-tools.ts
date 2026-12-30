@@ -27,6 +27,8 @@ export interface McpToolBridgeOptions {
   /** Harness level; "bare" disables the drift guard (matches the other columns). */
   harness: string;
   signal?: AbortSignal;
+  /** Tool names already carried by the transcript history for the drift guard. */
+  priorToolNames?: readonly string[];
   /** Fired after every execute with the outcome (fileDiff rides here). */
   onOutcome?: (name: string, outcome: ToolExecutionResult) => void;
 }
@@ -87,7 +89,7 @@ export async function callArenaTool(
  * Every handler calls tools.execute, so tool work stays on the guarded path.
  */
 export function createArenaMcpServer(tools: ToolAccess, options: McpToolBridgeOptions) {
-  const priorToolNames: string[] = [];
+  const priorToolNames: string[] = [...(options.priorToolNames ?? [])];
   const definitions = tools.registry.listDefinitions().map((definition) =>
     sdkTool(
       definition.name,

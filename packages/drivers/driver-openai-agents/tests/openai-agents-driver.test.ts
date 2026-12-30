@@ -276,6 +276,32 @@ describe("bindRegistryToolsForAgents", () => {
     const aborted = await invoke(write, { path: "a.txt", content: "x" });
     expect(String(aborted)).not.toContain("failed");
   });
+
+  it("seeds the drift guard from transcript history without running a blocked call", async () => {
+    const registry = createBuiltinToolRegistry();
+    const executed: string[] = [];
+    const bound = bindRegistryToolsForAgents(
+      {
+        registry,
+        names: new Set(registry.listDefinitions().map((definition) => definition.name)),
+        execute: async (name: string) => {
+          executed.push(name);
+          return { result: "ran", fileDiff: null, ok: true };
+        },
+      },
+      {
+        question: "alpha beta gamma delta epsilon zeta iota kappa",
+        harness: "verify",
+        priorToolNames: ["read"],
+      },
+    );
+    const invoke = (tool: unknown, args: Record<string, unknown>): Promise<unknown> =>
+      (tool as { invoke: (ctx: unknown, input: string) => Promise<unknown> }).invoke({}, JSON.stringify(args));
+    const bash = bound.find((tool) => tool.name === "bash");
+    const result = await invoke(bash, { command: "x".repeat(60) });
+    expect(String(result)).toContain("Guard rejected");
+    expect(executed).toEqual([]);
+  });
 });
 
 describe("toToolParameters", () => {

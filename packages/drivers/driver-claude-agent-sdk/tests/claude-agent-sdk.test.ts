@@ -317,6 +317,28 @@ describe("mcp tool bridge", () => {
     expect(result.isError).toBeUndefined();
     expect(JSON.stringify(result.content)).not.toContain("write ran");
   });
+
+  it("seeds the MCP drift guard from transcript history", async () => {
+    const executed: string[] = [];
+    const tools = toolAccess(executed);
+    const server = createArenaMcpServer(tools, {
+      question: "alpha beta gamma delta epsilon zeta iota kappa",
+      harness: "verify",
+      priorToolNames: ["write"],
+    });
+    // The SDK keeps its registered tools on the in-process MCP server instance;
+    // invoking the handler directly exercises the same closure the CLI calls.
+    const registered = (
+      server.instance as unknown as {
+        _registeredTools: Record<string, { handler: (args: Record<string, unknown>, extra: unknown) => Promise<unknown> }>;
+      }
+    )._registeredTools;
+    const handler = registered["bash"]?.handler;
+    expect(handler).toBeDefined();
+    const result = await handler?.({ command: "x".repeat(60) }, {});
+    expect(JSON.stringify(result)).toContain("Guard rejected");
+    expect(executed).toEqual([]);
+  });
 });
 
 describe("ClaudeAgentSdkDriver", () => {

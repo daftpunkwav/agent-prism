@@ -33,6 +33,7 @@ import {
 } from "@agentprism/harness";
 import {
   createRunState,
+  collectPriorToolNames,
   emitToolOutcomeEvents,
   eventOf,
   finishEvent,
@@ -165,6 +166,7 @@ export class OpenAIAgentsDriver implements AgentDriver {
           question,
           harness: config.harness,
           signal: context.signal,
+          priorToolNames: collectPriorToolNames(context.history),
           onOutcome: (name, outcome) => {
             state.toolCalls += 1;
             extra.push(...emitToolOutcomeEvents(label, state.workspaceName, state.step, name, outcome));
