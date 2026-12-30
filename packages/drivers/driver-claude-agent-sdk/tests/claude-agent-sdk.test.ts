@@ -273,7 +273,10 @@ describe("mcp tool bridge", () => {
     });
     expect(executed).toEqual(["read"]);
     expect(outcomes).toEqual(["read"]);
-    expect(result.content[0]).toEqual({ type: "text", text: "read ran" });
+    const content = result.content[0] as { type: string; text: string };
+    expect(content.type).toBe("text");
+    expect(content.text).toContain("read ran");
+    expect(content.text).toContain("[Task anchor]");
     expect(result.isError).toBeUndefined();
   });
 
@@ -295,7 +298,9 @@ describe("mcp tool bridge", () => {
     // client-facing text never echoes raw error detail), and isError is set so
     // the model can recover instead of the subprocess dying.
     expect(result.isError).toBe(true);
-    expect(result.content[0]).toMatchObject({ text: "Error: tool read failed: Error" });
+    const content = result.content[0] as { text: string };
+    expect(content.text).toContain("Error: tool read failed: Error");
+    expect(content.text).toContain("[Task anchor]");
   });
 
   it("blocks a drifted call the guard rejects and never executes it", async () => {
@@ -316,6 +321,7 @@ describe("mcp tool bridge", () => {
     expect(executed).toEqual([]);
     expect(result.isError).toBeUndefined();
     expect(JSON.stringify(result.content)).not.toContain("write ran");
+    expect(JSON.stringify(result.content).split("[Task anchor]")).toHaveLength(2);
   });
 
   it("seeds the MCP drift guard from transcript history", async () => {

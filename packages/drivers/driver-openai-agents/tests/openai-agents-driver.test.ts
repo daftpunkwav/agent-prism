@@ -269,7 +269,9 @@ describe("bindRegistryToolsForAgents", () => {
       (tool as { invoke: (ctx: unknown, input: string) => Promise<unknown> }).invoke({}, JSON.stringify(args));
     const read = bound.find((tool) => tool.name === "read");
     const write = bound.find((tool) => tool.name === "write");
-    await expect(invoke(read, { path: "a.txt" })).resolves.toContain("failed");
+    const failed = String(await invoke(read, { path: "a.txt" }));
+    expect(failed).toContain("failed");
+    expect(failed).toContain("[Task anchor]");
     // A cancellation must not surface as our tool-failure text. (The SDK converts a
     // thrown tool error into its own generic output, so the abort cannot reject the
     // invoke here; the run's own signal handling is what stops the column.)
@@ -300,6 +302,7 @@ describe("bindRegistryToolsForAgents", () => {
     const bash = bound.find((tool) => tool.name === "bash");
     const result = await invoke(bash, { command: "x".repeat(60) });
     expect(String(result)).toContain("Guard rejected");
+    expect(String(result).split("[Task anchor]")).toHaveLength(2);
     expect(executed).toEqual([]);
   });
 });

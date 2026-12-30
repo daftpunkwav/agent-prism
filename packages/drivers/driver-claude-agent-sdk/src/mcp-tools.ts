@@ -14,7 +14,7 @@
 import type { ToolDefinition, ToolExecutionResult } from "@agentprism/contracts";
 import { sanitizeErrorMessage } from "@agentprism/contracts";
 import { deriveToolZodRawShape, normalizeToolCallArgs } from "@agentprism/driver-run-support";
-import { blockedToolMessageContent, type ToolAccess } from "@agentprism/harness";
+import { blockedToolMessageContent, injectToolResultReminder, type ToolAccess } from "@agentprism/harness";
 import { createSdkMcpServer, tool as sdkTool } from "@anthropic-ai/claude-agent-sdk";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 
@@ -75,12 +75,15 @@ export async function callArenaTool(
       ...(options.signal !== undefined ? { signal: options.signal } : {}),
     });
     options.onOutcome?.(definition.name, outcome);
-    return textResult(outcome.result);
+    return textResult(injectToolResultReminder(outcome.result, options.question));
   } catch (error) {
     // Cancellation is not a tool failure: the abort error propagates so the column
     // tears down, exactly like the other backends' tool paths.
     if ((error as Error)?.name === "AbortError") throw error;
-    return textResult(`Error: tool ${definition.name} failed: ${sanitizeErrorMessage(error)}`, true);
+    return textResult(
+      injectToolResultReminder(`Error: tool ${definition.name} failed: ${sanitizeErrorMessage(error)}`, options.question),
+      true,
+    );
   }
 }
 

@@ -96,7 +96,10 @@ export function bindRegistryToolsForAgents(tools: ToolAccess, options: AgentTool
           // the rethrow here keeps the intent (and matches the other bridges) without
           // being the mechanism that stops a cancelled column.
           if ((error as Error)?.name === "AbortError") throw error;
-          return `Error: tool ${definition.name} failed: ${sanitizeErrorMessage(error)}`;
+          return injectToolResultReminder(
+            `Error: tool ${definition.name} failed: ${sanitizeErrorMessage(error)}`,
+            options.question,
+          );
         }
         options.onOutcome?.(definition.name, outcome);
         return injectToolResultReminder(outcome.result, options.question);

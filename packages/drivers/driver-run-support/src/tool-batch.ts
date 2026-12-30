@@ -18,7 +18,7 @@ import type {
   ToolExecutionResult,
 } from "@agentprism/contracts";
 import { OBSERVATION_MAX_CHARS, sanitizeErrorMessage } from "@agentprism/contracts";
-import { blockedToolMessageContent, type AgentExecutionContext } from "@agentprism/harness";
+import { blockedToolMessageContent, injectToolResultReminder, type AgentExecutionContext } from "@agentprism/harness";
 import { eventOf, emitToolOutcomeEvents, normalizeActionArgs, canonicalToolName } from "./event-translation.js";
 
 /**
@@ -67,7 +67,7 @@ export async function* executeToolCalls(
     if (!tools.names.has(name)) {
       yield {
         role: "tool",
-        content: `Error: tool ${name} is not authorized`,
+        content: injectToolResultReminder(`Error: tool ${name} is not authorized`, question),
         toolCallId: call.id,
         name,
       };
@@ -110,6 +110,8 @@ export async function* executeToolCalls(
       workspace: workspaceName,
     });
 
-    yield { role: "tool", content: result, toolCallId: call.id, name };
+    // Only the model-facing ToolMessage gets the task anchor; the observation
+    // event above keeps the raw outcome for logs and scoring.
+    yield { role: "tool", content: injectToolResultReminder(result, question), toolCallId: call.id, name };
   }
 }
