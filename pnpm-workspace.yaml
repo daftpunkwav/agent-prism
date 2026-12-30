@@ -76,13 +76,19 @@ auditConfig:
 #   the six unrelated minimatch@3.1.5 consumers from 3.x to 11.x. The only
 #   minimatch@10 path in the tree is eslint tooling in apps/web (lint-time
 #   tsconfig glob matching), so the exposure is dev-tooling only.
+# - tar >=8.2.1 (GHSA-q6pp-gp3x-fc7h and GHSA-qxp6-2fh7-hvwj, high, plus the
+#   remaining tar advisories below 8.2.1): @openai/agents-core@0.25.0 pins
+#   8.1.1 exactly, so the dependency range cannot resolve a patched release on
+#   its own; arrives in production via the openai-agents driver and is scoped
+#   to that consumer.
 # Upper bounds keep a later lockfile re-resolution inside the consumers'
 # declared ranges' breaking-major boundary (next pins ^0.35.4, @openai/
-# agents-core a 2.x client, minimatch below its next major), not merely below
-# a breaking major. Re-check the floors on any next, @openai/agents, or
-# @typescript-eslint bump, and drop them once the declaring packages reach the
-# patched ranges on their own.
+# agents-core a 2.x client and tar within 8.x, minimatch below its next major),
+# not merely below a breaking major. Re-check the floors on any next,
+# @openai/agents, tar, or @typescript-eslint bump, and drop them once the
+# declaring packages reach the patched ranges on their own.
 overrides:
   sharp: ">=0.35.5 <0.36"
   '@modelcontextprotocol/client': ">=2.2.0 <3"
+  '@openai/agents-core>tar': ">=8.2.1 <9"
   '@typescript-eslint/typescript-estree>minimatch': ">=11.0.1 <12"
