@@ -73,14 +73,13 @@ describe("runAgentExecution subagent delegation", () => {
   });
 
   it("reports child failure honestly instead of throwing", async () => {
-    let result = "";
+    let outcome: ToolExecutionResult | null = null;
     const probe: AgentDriver = {
       frameworkId: "probe-stub",
       displayName: "ProbeStub",
       async *run(ctx: AgentExecutionContext): AsyncGenerator<ArenaEvent> {
         if (!ctx.identity.agentId.endsWith("/sub")) {
-          const outcome = await ctx.tools.execute("subagent", { task: "blow up" });
-          result = outcome.result;
+          outcome = await ctx.tools.execute("subagent", { task: "blow up" });
         } else {
           throw new Error("boom");
         }
@@ -89,9 +88,14 @@ describe("runAgentExecution subagent delegation", () => {
     };
     const deps = testDeps();
     await collect(deps, testSpec(probe));
+    expect(outcome).not.toBeNull();
+    const failed = outcome as ToolExecutionResult | null;
+    // A failed child run is a failed tool call, not a success with error text.
+    expect(failed?.ok).toBe(false);
+    expect(failed?.code).toBe("workspace_error");
     // Nested driver errors pass through the anti-leak sanitizer (name only),
     // exactly like top-level run failures: honesty without internals.
-    expect(result).toContain("(subagent failed: Error)");
+    expect(failed?.result).toContain("(subagent failed: Error)");
   });
 
   it("folds a child's terminal usage into the parent totals without replacing its context pressure", async () => {

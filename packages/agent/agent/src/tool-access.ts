@@ -23,6 +23,7 @@ import {
   type SessionRecord,
   type SkillPolicy,
   type ToolDefinition,
+  type ToolExecutionResult,
   type ToolExecuteOptions,
   type ToolWorkspace,
 } from "@agentprism/contracts";
@@ -58,13 +59,33 @@ import { mcpToolsForPolicy, MCP_FETCH_TIMEOUT_MS, registerMcpTools } from "@agen
 import { MapToolRegistry, selectToolNames } from "@agentprism/tool-registry";
 
 /**
+ * Structured receipt of one delegated child run. `ok=false` is a failed child
+ * (it never echoes into a success receipt); `text` always stays readable so the
+ * parent model still sees partial answers and the failure reason.
+ */
+export interface DelegationReceipt {
+  ok: boolean;
+  text: string;
+  /** Child error when `ok` is false. */
+  error?: string;
+}
+
+/** Maps a delegation receipt onto the tool-result contract: failed children surface ok:false. */
+function delegationResult(receipt: DelegationReceipt, prefix = ""): ToolExecutionResult {
+  const text = prefix === "" ? receipt.text : `${prefix} ${receipt.text}`;
+  return receipt.ok
+    ? { result: text, fileDiff: null, ok: true }
+    : { result: text, fileDiff: null, ok: false, code: "workspace_error" };
+}
+
+/**
  * Runs one nested turn and resolves its final answer text (never throws: failures become text).
  * mode=spawn starts blank-history; mode=fork inherits the parent transcript so far.
  */
-export type SubagentSpawn = (task: string, maxSteps: number, mode?: "spawn" | "fork") => Promise<string>;
+export type SubagentSpawn = (task: string, maxSteps: number, mode?: "spawn" | "fork") => Promise<DelegationReceipt>;
 
 /** Runs bounded fresh-child rounds toward one objective (never throws: failures become text). */
-export type RalphSpawn = (objective: string, maxRounds: number) => Promise<string>;
+export type RalphSpawn = (objective: string, maxRounds: number) => Promise<DelegationReceipt>;
 
 /**
  * Operator-tunable delegation/fetch knobs for one column execution. Absent
@@ -94,7 +115,7 @@ function liveRalphTool(spawn: RalphSpawn, tuning: AgentToolTuning): ToolDefiniti
         return { result: "Error: objective must be a non-empty goal description", fileDiff: null, ok: false, code: "workspace_error" };
       }
       const maxRounds = Math.min(tuning.ralphMaxRounds ?? RALPH_MAX_ROUNDS, Math.max(1, readInt(args, "max_rounds", RALPH_DEFAULT_ROUNDS)));
-      return { result: await spawn(objective, maxRounds), fileDiff: null, ok: true };
+      return delegationResult(await spawn(objective, maxRounds));
     },
   };
 }
@@ -243,7 +264,7 @@ export type ScatterSpawn = (
   maxSteps: number,
   mode: "spawn" | "fork",
   strategy: "concat" | "vote",
-) => Promise<string>;
+) => Promise<DelegationReceipt>;
 
 /** Wraps a scatter hook as the live scatter ToolDefinition (same name/schema as the placeholder). */
 function liveScatterTool(spawn: ScatterSpawn): ToolDefinition {
@@ -261,7 +282,7 @@ function liveScatterTool(spawn: ScatterSpawn): ToolDefinition {
       const maxSteps = Math.min(SCATTER_MAX_STEPS, Math.max(1, readInt(args, "max_steps", SCATTER_DEFAULT_STEPS)));
       const mode = normalizeSubagentMode(args.mode);
       const strategy = String(args.strategy ?? "").trim().toLowerCase() === "vote" ? "vote" : "concat";
-      return { result: await spawn(tasks, maxSteps, mode, strategy), fileDiff: null, ok: true };
+      return delegationResult(await spawn(tasks, maxSteps, mode, strategy));
     },
   };
 }
@@ -277,8 +298,10 @@ function liveSubagentTool(spawn: SubagentSpawn, tuning: AgentToolTuning): ToolDe
       }
       const maxSteps = Math.min(tuning.subagentMaxSteps ?? SUBAGENT_MAX_STEPS, Math.max(1, readInt(args, "max_steps", SUBAGENT_DEFAULT_STEPS)));
       const mode = normalizeSubagentMode(args.mode);
-      const answer = await spawn(task, maxSteps, mode);
-      return { result: mode === "fork" ? `[forked context] ${answer}` : answer, fileDiff: null, ok: true };
+      const receipt = await spawn(task, maxSteps, mode);
+      // The fork marker only labels a successful inherited answer; failure text
+      // already carries its own context.
+      return delegationResult(receipt, receipt.ok && mode === "fork" ? "[forked context]" : "");
     },
   };
 }

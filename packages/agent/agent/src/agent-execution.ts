@@ -66,10 +66,17 @@ import {
   type McpTransport,
 } from "@agentprism/tool-mcp";
 import { resolveRunWorkspace } from "./run-workspace.js";
-import { buildToolAccess, type AgentToolTuning, type RalphSpawn, type ScatterSpawn, type SubagentSpawn } from "./tool-access.js";
+import {
+  buildToolAccess,
+  type AgentToolTuning,
+  type DelegationReceipt,
+  type RalphSpawn,
+  type ScatterSpawn,
+  type SubagentSpawn,
+} from "./tool-access.js";
 
 // Spawn hook types stay on the agent public surface (moved to ./tool-access.js).
-export type { AgentToolTuning, RalphSpawn, ScatterSpawn, SubagentSpawn } from "./tool-access.js";
+export type { AgentToolTuning, DelegationReceipt, RalphSpawn, ScatterSpawn, SubagentSpawn } from "./tool-access.js";
 
 /** Runner dependencies: only infrastructure abstractions; framework-agnostic. */
 export interface AgentExecutionDeps {
@@ -451,20 +458,22 @@ export async function* runAgentExecution(
     const subagentSpawn: SubagentSpawn | undefined =
       subagentDepth >= maxDelegationDepth
         ? undefined
-        : async (task: string, maxSteps: number, mode: "spawn" | "fork" = "spawn"): Promise<string> => {
+        : async (task: string, maxSteps: number, mode: "spawn" | "fork" = "spawn"): Promise<DelegationReceipt> => {
             // Fork inherits the parent transcript so far (prior turns plus the
             // current question for grounding); the subtask rides as the child
             // question. Parent history is already bounded by the chat contract.
             const inherited: ChatMessage[] =
               mode === "fork" ? [...spec.history, { role: "user", content: spec.question }] : [];
             const nested = await runDelegated(task, maxSteps, "/sub", [SUBAGENT_TOOL_NAME], inherited);
-            if (nested.failure !== null) return `(subagent failed: ${nested.failure})`;
-            return nested.answer;
+            if (nested.failure !== null) {
+              return { ok: false, text: `(subagent failed: ${nested.failure})`, error: nested.failure };
+            }
+            return { ok: true, text: nested.answer };
           };
     const ralphSpawn: RalphSpawn | undefined =
       subagentDepth >= maxDelegationDepth
         ? undefined
-        : async (objective: string, maxRounds: number): Promise<string> => {
+        : async (objective: string, maxRounds: number): Promise<DelegationReceipt> => {
             let handoff = "";
             let lastAnswer = "";
             for (let round = 1; round <= maxRounds; round += 1) {
@@ -481,22 +490,37 @@ export async function* runAgentExecution(
                 [SUBAGENT_TOOL_NAME, RALPH_TOOL_NAME],
               );
               if (nested.failure !== null) {
-                return `[ralph blocked in round ${round}]\n${nested.failure}`;
+                return {
+                  ok: false,
+                  text: `[ralph blocked in round ${round}]\n${nested.failure}`,
+                  error: nested.failure,
+                };
               }
               lastAnswer = nested.answer;
               handoff = lastAnswer.slice(0, RALPH_HANDOFF_CHARS);
               const status = parseRalphStatus(lastAnswer);
-              if (status === "complete") return `[ralph complete after ${round} round(s)]\n${lastAnswer}`;
-              if (status !== "continue") return `[ralph blocked after ${round} round(s)]\n${lastAnswer}`;
+              if (status === "complete") {
+                return { ok: true, text: `[ralph complete after ${round} round(s)]\n${lastAnswer}` };
+              }
+              // A model-reported blocked/budget-limited loop is a successful loop
+              // outcome (the child ran); only a failed child run surfaces ok:false.
+              if (status !== "continue") {
+                return { ok: true, text: `[ralph blocked after ${round} round(s)]\n${lastAnswer}` };
+              }
             }
-            return `[ralph budget-limited after ${maxRounds} round(s)]\n${lastAnswer}`;
+            return { ok: true, text: `[ralph budget-limited after ${maxRounds} round(s)]\n${lastAnswer}` };
           };
     // Scatter fan-out shares the delegation ceiling: children run at depth+1
     // with every delegation tool withheld, so fan-out can never recurse.
     const scatterSpawn: ScatterSpawn | undefined =
       subagentDepth >= maxDelegationDepth
         ? undefined
-        : async (tasks: string[], maxSteps: number, mode: "spawn" | "fork", strategy: "concat" | "vote"): Promise<string> => {
+        : async (
+            tasks: string[],
+            maxSteps: number,
+            mode: "spawn" | "fork",
+            strategy: "concat" | "vote",
+          ): Promise<DelegationReceipt> => {
             const inheritedBase: ChatMessage[] =
               mode === "fork" ? [...spec.history, { role: "user", content: spec.question }] : [];
             const results = new Array<{ answer: string; failure: string | null }>(tasks.length);
@@ -526,12 +550,37 @@ export async function* runAgentExecution(
             const settled = results.map((nested, index) =>
               nested.failure !== null ? `[task ${index + 1}/${tasks.length}: failed: ${nested.failure}]` : nested.answer,
             );
+            const failures = results.flatMap((nested, index) =>
+              nested.failure !== null ? [{ index, failure: nested.failure }] : [],
+            );
+            const failureText = failures
+              .map(({ index, failure }) => `task ${index + 1}: ${failure}`)
+              .join("; ");
             if (strategy === "vote") {
-              const { winner, counts } = majorityVote(settled);
-              const tally = counts.map((count, index) => `task ${index + 1}: ${count} vote(s)`).join(", ");
-              return `[scatter vote: task ${winner + 1} wins (${tally})]\n${settled[winner] as string}`;
+              // Failed children are not candidates: voting runs only over the
+              // successful answers so a failure memo can never outvote or tie a
+              // real answer.
+              const eligible = results.flatMap((nested, index) =>
+                nested.failure === null ? [{ index, answer: nested.answer }] : [],
+              );
+              if (eligible.length === 0) {
+                return {
+                  ok: false,
+                  text: `[scatter vote failed: no task produced an answer]\n${settled.join("\n")}`,
+                  error: failureText,
+                };
+              }
+              const { winner, counts } = majorityVote(eligible.map((entry) => entry.answer));
+              const winnerTask = eligible[winner] as { index: number; answer: string };
+              const tally = eligible
+                .map((entry, position) => `task ${entry.index + 1}: ${counts[position] ?? 0} vote(s)`)
+                .join(", ");
+              const failedNote = failures.length === 0 ? "" : `\n[failed and not voted: ${failureText}]`;
+              const text = `[scatter vote: task ${winnerTask.index + 1} wins (${tally})]\n${winnerTask.answer}${failedNote}`;
+              return failures.length === 0 ? { ok: true, text } : { ok: false, text, error: failureText };
             }
-            return settled.map((answer, index) => `[task ${index + 1}/${tasks.length}]\n${answer}`).join("\n\n");
+            const text = settled.map((answer, index) => `[task ${index + 1}/${tasks.length}]\n${answer}`).join("\n\n");
+            return failures.length === 0 ? { ok: true, text } : { ok: false, text, error: failureText };
           };
     // Column policies read from the typed config (PipelineConfig always carries
     // them — schema defaults or baseline/builder assembly fill every field).

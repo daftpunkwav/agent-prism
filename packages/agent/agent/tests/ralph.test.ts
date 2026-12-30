@@ -130,6 +130,28 @@ describe("runAgentExecution ralph_loop delegation", () => {
     expect(state.childQuestions).toHaveLength(2);
   });
 
+  it("surfaces a failed child round as ok:false with the readable memo", async () => {
+    const state: { parentCall: Promise<ToolExecutionResult> | null } = { parentCall: null };
+    const driver: AgentDriver = {
+      frameworkId: "ralph-stub",
+      displayName: "RalphStub",
+      async *run(ctx: AgentExecutionContext): AsyncGenerator<ArenaEvent> {
+        if (!ctx.identity.agentId.includes("/ralph-")) {
+          state.parentCall = ctx.tools.execute("ralph_loop", { objective: "build it", max_rounds: 2 });
+          return;
+        }
+        throw new Error("round boom");
+      },
+    };
+    await collect(testDeps(), testSpec(driver));
+    if (state.parentCall === null) throw new Error("delegation never ran");
+    const outcome = await state.parentCall;
+    expect(outcome.ok).toBe(false);
+    expect(outcome.code).toBe("workspace_error");
+    expect(outcome.result).toContain("[ralph blocked in round 1]");
+    expect(outcome.result).toContain("Error");
+  });
+
   it("withholds delegation tools from rounds and rejects blank objectives", async () => {
     const deps = testDeps();
     const state = { nested: null as Promise<ToolExecutionResult> | null, blank: null as Promise<ToolExecutionResult> | null };
