@@ -166,6 +166,33 @@ describe("runAutogenFrameworkBridge", () => {
     expect(echo?.content.endsWith("budget:-1")).toBe(true);
   });
 
+  it("fails the run when the host refuses a completion past max_steps", async () => {
+    let invokes = 0;
+    const llm: LlmAdapter = {
+      invoke: async () => {
+        invokes += 1;
+        return { text: `reply-${invokes}`, toolCalls: [] };
+      },
+      async *stream() {},
+    };
+    const events: ArenaEvent[] = [];
+    for await (const event of runAutogenFrameworkBridge({
+      context: contextWith(llm, {
+        config: PipelineConfigSchema.parse({ label: "col", harness: "bare", max_steps: 1 }),
+      }),
+      interpreter: process.execPath,
+      bootstrapPath: FAKE_BOOTSTRAP,
+    })) {
+      events.push(event);
+    }
+    expect(invokes).toBe(1);
+    expect(events.some((event) => event.type === "error" && event.message.includes("step budget exhausted"))).toBe(true);
+    const complete = events.at(-1);
+    expect(complete?.type).toBe("complete");
+    expect(complete?.metrics?.steps).toBe(1);
+    expect(complete?.metrics?.success).toBe(false);
+  });
+
   it("feeds the drift guard the transcript's prior tool calls", async () => {
     vi.stubEnv("FAKE_SCENARIO", "drift");
     try {

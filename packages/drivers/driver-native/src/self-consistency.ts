@@ -38,10 +38,11 @@ export async function* runSelfConsistencyLoop(args: {
   stats: { step: number; turns: number; toolCalls: number };
   retrieveSnippets: (query: string) => string;
   toolDefinitions: readonly ToolDefinition[];
-}): AsyncGenerator<ArenaEvent> {
+}): AsyncGenerator<ArenaEvent, boolean> {
   const { context, system, user, history, maxSteps, stats, retrieveSnippets, toolDefinitions } = args;
   const attempts = selfConsistencyAttempts();
   const samples: string[] = [];
+  let anyBudgetExhausted = false;
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     const turnsAtAttemptStart = stats.turns;
     const attemptState = createReasoningState("react");
@@ -75,6 +76,9 @@ export async function* runSelfConsistencyLoop(args: {
       }
       afterLlm(attemptState, response, true);
     }
+    if (!isFinished(attemptState) && stats.turns - turnsAtAttemptStart >= maxSteps) {
+      anyBudgetExhausted = true;
+    }
     const extracted = extractAnswerFromEvents(attemptEvents).trim();
     if (extracted !== "") samples.push(extracted);
   }
@@ -83,4 +87,5 @@ export async function* runSelfConsistencyLoop(args: {
     workspace: context.workspace.name,
     step: stats.step,
   });
+  return anyBudgetExhausted;
 }

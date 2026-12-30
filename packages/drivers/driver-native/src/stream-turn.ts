@@ -37,13 +37,17 @@ export async function* streamLlmTurn(
   const extra = phaseHint(reasoning);
   if (extra.length > 0) prepared.push(...extra);
 
-  const tools = toolDefinitions.length > 0 && shouldBindTools(reasoning) ? toolDefinitions : undefined;
+  // Tool-free reasoning phases must reject provider tool calls even when the
+  // phase state normally binds tools; the registry is only the binding source.
+  const toolsAllowed = shouldBindTools(reasoning);
+  const tools = toolsAllowed && toolDefinitions.length > 0 ? toolDefinitions : undefined;
 
   stats.step += 1;
   stats.turns += 1;
   const streamStep = stats.step;
   let text = "";
   const toolCalls: NonNullable<LlmAssistantMessage["toolCalls"]> = [];
+  let ignoredToolCalls = 0;
 
   // Announce the call before the first token: a buffering provider can stay silent
   // for the whole turn, and this event is the column's only real-time signal
@@ -78,7 +82,8 @@ export async function* streamLlmTurn(
       });
     }
     if (part.toolCalls !== undefined && part.toolCalls.length > 0) {
-      toolCalls.push(...part.toolCalls);
+      if (toolsAllowed) toolCalls.push(...part.toolCalls);
+      else ignoredToolCalls += part.toolCalls.length;
     }
   }
 
@@ -89,6 +94,15 @@ export async function* streamLlmTurn(
     content: "",
     workspace: workspaceName,
   });
+  if (ignoredToolCalls > 0) {
+    yield eventOf({
+      type: "reflect",
+      pipeline: label,
+      step: streamStep,
+      content: `[Native] ignored ${ignoredToolCalls} tool call(s) returned during a tool-free phase.`,
+      workspace: workspaceName,
+    });
+  }
 
   yield {
     role: "assistant",

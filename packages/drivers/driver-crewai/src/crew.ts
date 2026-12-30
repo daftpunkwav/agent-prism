@@ -62,7 +62,7 @@ export interface ManagerAssignment {
 
 /**
  * Parses the manager's delegation reply. CREW_COMPLETE maps to a completing
- * reviewer pass; unparsable replies return null (caller falls back).
+ * reviewer pass; unparsable replies return null and fail the run.
  */
 export function parseManagerAssignment(text: string): ManagerAssignment | null {
   if (text.includes(CREW_COMPLETE_KEYWORD)) {

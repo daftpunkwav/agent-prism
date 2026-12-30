@@ -99,7 +99,10 @@ describe("SelfCritiqueDriver", () => {
     expect(types).toContain("complete");
     const verdicts = events.filter((e) => e.type === "reflect").map((e) => e.content);
     expect(verdicts.some((c) => c.includes("Critic score 7"))).toBe(true);
-    expect(events.find((e) => e.type === "complete")?.metrics?.success).toBe(true);
+    const complete = events.find((e) => e.type === "complete");
+    expect(complete?.metrics?.success).toBe(true);
+    // Two executor turns plus both per-batch critic calls.
+    expect(complete?.metrics?.steps).toBe(4);
   });
 
   it("keeps looping after a tool batch when max_steps is the unlimited sentinel", async () => {
@@ -157,6 +160,44 @@ describe("SelfCritiqueDriver", () => {
     expect(complete?.token_stats?.input_tokens).toBe(22);
     expect(complete?.token_stats?.output_tokens).toBe(14);
   });
+
+  it("fails the column when a critic call throws instead of treating it as done", async () => {
+    let streamCalls = 0;
+    const base = stubLlm(["SCORE: 9\nNEXT: DONE"], [{ text: "final answer" }]);
+    const llm: LlmAdapter = {
+      invoke: async () => {
+        throw new Error("critic down");
+      },
+      async *stream(messages, options) {
+        streamCalls += 1;
+        yield* base.stream(messages, options);
+      },
+    };
+    const events = await collect(contextWith(llm));
+    expect(streamCalls).toBe(1);
+    expect(events.some((e) => e.type === "error")).toBe(true);
+    const complete = events.find((e) => e.type === "complete");
+    expect(complete?.metrics?.success).toBe(false);
+  });
+
+  it("fails the column when the critic replies without a parseable score", async () => {
+    const llm = stubLlm(["looks fine to me"], [{ text: "final answer" }]);
+    const events = await collect(contextWith(llm));
+    expect(events.some((e) => e.type === "error" && e.message.includes("CriticResponseError"))).toBe(true);
+    const complete = events.find((e) => e.type === "complete");
+    expect(complete?.metrics?.success).toBe(false);
+  });
+
+  it("counts critic calls against max_steps and fails when the budget stops the loop", async () => {
+    const llm = stubLlm(["SCORE: 9\nNEXT: DONE"], [
+      { text: "still working", toolCalls: [{ id: "c1", name: "read", args: {} }] },
+    ]);
+    const events = await collect(contextWith(llm, "react", 2));
+    const complete = events.find((e) => e.type === "complete");
+    expect(complete?.metrics?.steps).toBe(2);
+    expect(complete?.metrics?.success).toBe(false);
+    expect(events.some((e) => e.type === "error" && e.message.includes("step budget exhausted"))).toBe(true);
+  });
 });
 
 describe("criticBudgetFor", () => {
@@ -171,8 +212,9 @@ describe("criticBudgetFor", () => {
       ["SCORE: 1\nNEXT: try harder", "SCORE: 1\nNEXT: try again", "SCORE: 1\nNEXT: last try", "SCORE: 9\nNEXT: DONE"],
       [{ text: "w1" }, { text: "w2" }, { text: "w3" }, { text: "w4" }, { text: "final" }],
     );
-    const events = await collect(contextWith(llm, "reflexion"));
+    const events = await collect(contextWith(llm, "reflexion", 12));
     const verdicts = events.filter((e) => e.type === "reflect").map((e) => e.content);
     expect(verdicts.some((c) => c.includes("Critic redirect 3/3"))).toBe(true);
+    expect(events.find((e) => e.type === "complete")?.metrics?.success).toBe(true);
   });
 });

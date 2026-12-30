@@ -200,4 +200,34 @@ describe("LangGraphDriver.run", () => {
       context.cleanup();
     }
   });
+
+  it("fails with an error when max_steps stops a React loop that still wants tools", { timeout: 60_000 }, async () => {
+    const driver = new LangGraphDriver();
+    const model = new ScriptedChatModel([toolCallMessage("grep", { pattern: "x" })]);
+    const context = executionContext(model, undefined, { max_steps: 1 });
+    try {
+      const events = await collect(driver.run(context));
+      expect(events.some((event) => event.type === "error" && event.message.includes("step budget exhausted"))).toBe(true);
+      const terminal = events.at(-1);
+      expect(terminal?.type).toBe("complete");
+      expect((terminal as ArenaEvent & { metrics: { success: boolean } }).metrics.success).toBe(false);
+    } finally {
+      context.cleanup();
+    }
+  });
+
+  it("keeps a natural answer on the last allowed turn successful", { timeout: 60_000 }, async () => {
+    const driver = new LangGraphDriver();
+    const model = new ScriptedChatModel([new AIMessage("answered on the last turn")]);
+    const context = executionContext(model, undefined, { max_steps: 1 });
+    try {
+      const events = await collect(driver.run(context));
+      expect(events.some((event) => event.type === "error")).toBe(false);
+      const terminal = events.at(-1);
+      expect(terminal?.type).toBe("complete");
+      expect((terminal as ArenaEvent & { metrics: { success: boolean } }).metrics.success).toBe(true);
+    } finally {
+      context.cleanup();
+    }
+  });
 });

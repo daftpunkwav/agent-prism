@@ -44,6 +44,8 @@ export interface AgentToolBridgeOptions {
   /** Harness level; "bare" disables the drift guard (matches the other columns). */
   harness: string;
   signal?: AbortSignal;
+  /** Tool names already carried by the transcript history for the drift guard. */
+  priorToolNames?: readonly string[];
   /** Fired after every real execute with the outcome (fileDiff rides here). */
   onOutcome?: (name: string, outcome: ToolExecutionResult) => void;
 }
@@ -55,7 +57,7 @@ export interface AgentToolBridgeOptions {
  * differ per tool, and callers only pass the list to the Agent constructor.
  */
 export function bindRegistryToolsForAgents(tools: ToolAccess, options: AgentToolBridgeOptions) {
-  const priorToolNames: string[] = [];
+  const priorToolNames: string[] = [...(options.priorToolNames ?? [])];
   return tools.registry.listDefinitions().map((definition) =>
     agentTool<ArenaToolParameters>({
       name: definition.name,
@@ -94,7 +96,10 @@ export function bindRegistryToolsForAgents(tools: ToolAccess, options: AgentTool
           // the rethrow here keeps the intent (and matches the other bridges) without
           // being the mechanism that stops a cancelled column.
           if ((error as Error)?.name === "AbortError") throw error;
-          return `Error: tool ${definition.name} failed: ${sanitizeErrorMessage(error)}`;
+          return injectToolResultReminder(
+            `Error: tool ${definition.name} failed: ${sanitizeErrorMessage(error)}`,
+            options.question,
+          );
         }
         options.onOutcome?.(definition.name, outcome);
         return injectToolResultReminder(outcome.result, options.question);

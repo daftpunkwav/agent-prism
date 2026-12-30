@@ -16,6 +16,10 @@ import { AgentState, hasToolCalls, llmMessages, stepBudgetExhausted, withNodeCon
 import { reactToolNode } from "./tool-node.js";
 
 async function reflexionExecuteNode(state: AgentStateType, deps: ReasoningGraphDeps): Promise<Partial<AgentStateType>> {
+  if (stepBudgetExhausted(state)) {
+    deps.onStepBudgetExhausted?.();
+    return {};
+  }
   const response = await streamToAiMessage(
     bindToolsSafe(deps.model, deps.lcTools),
     llmMessages(state, deps),
@@ -53,11 +57,14 @@ function reflexionAfterExecute(state: AgentStateType): "tools" | "reflect" {
   return "reflect";
 }
 
-function reflexionShouldContinue(state: AgentStateType): "execute" | typeof END {
-  if (stepBudgetExhausted(state)) return END;
+function reflexionShouldContinue(state: AgentStateType, deps: ReasoningGraphDeps): "execute" | typeof END {
   const reflections = state.reflections ?? [];
   const lastReflection = reflections[reflections.length - 1] ?? "";
   if (REFLEXION_RETRY_KEYWORDS.some((keyword) => lastReflection.includes(keyword))) {
+    if (stepBudgetExhausted(state)) {
+      deps.onStepBudgetExhausted?.();
+      return END;
+    }
     return "execute";
   }
   return END;
@@ -79,7 +86,7 @@ export function buildReflexionGraph(deps: ReasoningGraphDeps) {
       reflect: "reflect",
     })
     .addEdge("tools", "execute")
-    .addConditionalEdges("reflect", (state: AgentStateType) => reflexionShouldContinue(state), {
+    .addConditionalEdges("reflect", (state: AgentStateType) => reflexionShouldContinue(state, deps), {
       execute: "execute",
       [END]: END,
     });

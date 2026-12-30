@@ -30,6 +30,7 @@ import {
 } from "@agentprism/contracts";
 import { buildHistoryMessages, buildSystemUser, recordAdapterUsage, type AgentExecutionContext } from "@agentprism/harness";
 import {
+  collectPriorToolNames,
   createRunState,
   emitToolOutcomeEvents,
   eventOf,
@@ -197,6 +198,7 @@ export class ClaudeAgentSdkDriver implements AgentDriver {
         question,
         harness: config.harness,
         signal: context.signal,
+        priorToolNames: collectPriorToolNames(context.history),
         onOutcome: (name, outcome) => {
           state.toolCalls += 1;
           extra.push(...emitToolOutcomeEvents(label, state.workspaceName, state.step, name, outcome));

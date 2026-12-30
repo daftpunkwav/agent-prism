@@ -14,7 +14,7 @@
 import type { ToolDefinition, ToolExecutionResult } from "@agentprism/contracts";
 import { sanitizeErrorMessage } from "@agentprism/contracts";
 import { deriveToolZodRawShape, normalizeToolCallArgs } from "@agentprism/driver-run-support";
-import { blockedToolMessageContent, type ToolAccess } from "@agentprism/harness";
+import { blockedToolMessageContent, injectToolResultReminder, type ToolAccess } from "@agentprism/harness";
 import { createSdkMcpServer, tool as sdkTool } from "@anthropic-ai/claude-agent-sdk";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 
@@ -27,6 +27,8 @@ export interface McpToolBridgeOptions {
   /** Harness level; "bare" disables the drift guard (matches the other columns). */
   harness: string;
   signal?: AbortSignal;
+  /** Tool names already carried by the transcript history for the drift guard. */
+  priorToolNames?: readonly string[];
   /** Fired after every execute with the outcome (fileDiff rides here). */
   onOutcome?: (name: string, outcome: ToolExecutionResult) => void;
 }
@@ -73,12 +75,15 @@ export async function callArenaTool(
       ...(options.signal !== undefined ? { signal: options.signal } : {}),
     });
     options.onOutcome?.(definition.name, outcome);
-    return textResult(outcome.result);
+    return textResult(injectToolResultReminder(outcome.result, options.question));
   } catch (error) {
     // Cancellation is not a tool failure: the abort error propagates so the column
     // tears down, exactly like the other backends' tool paths.
     if ((error as Error)?.name === "AbortError") throw error;
-    return textResult(`Error: tool ${definition.name} failed: ${sanitizeErrorMessage(error)}`, true);
+    return textResult(
+      injectToolResultReminder(`Error: tool ${definition.name} failed: ${sanitizeErrorMessage(error)}`, options.question),
+      true,
+    );
   }
 }
 
@@ -87,7 +92,7 @@ export async function callArenaTool(
  * Every handler calls tools.execute, so tool work stays on the guarded path.
  */
 export function createArenaMcpServer(tools: ToolAccess, options: McpToolBridgeOptions) {
-  const priorToolNames: string[] = [];
+  const priorToolNames: string[] = [...(options.priorToolNames ?? [])];
   const definitions = tools.registry.listDefinitions().map((definition) =>
     sdkTool(
       definition.name,

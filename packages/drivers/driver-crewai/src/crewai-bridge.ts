@@ -38,6 +38,7 @@ import {
   eventOf,
   runChildBridge,
   executeToolCalls,
+  StepBudgetExhaustedError,
   stepBudgetFor,
   priorToolNamesFromWire,
   resolveBridgeScript,
@@ -96,6 +97,7 @@ export async function* runCrewaiFrameworkBridge(options: CrewaiBridgeOptions): A
   // History belongs to the conversation's first completion: the crew's own
   // transcript carries every later turn (see withHistory).
   let firstCompletion = true;
+  let budgetExhausted = false;
   // Tool names the last transcript already carried. At tool_request time the
   // current batch is not in it yet, so this is exactly the "prior calls" list the
   // drift guard compares against on every other backend.
@@ -116,6 +118,7 @@ export async function* runCrewaiFrameworkBridge(options: CrewaiBridgeOptions): A
         // parses a completion that does not fit its output protocol); this
         // column's contract is the bound, not the framework's failure text. The
         // completion keeps the JSON envelope protocol: real bootstraps parse it.
+        budgetExhausted = true;
         return JSON.stringify({ content: BRIDGE_BUDGET_EXHAUSTED_NOTE, toolCalls: [] });
       }
       stats.turns += 1;
@@ -239,7 +242,17 @@ export async function* runCrewaiFrameworkBridge(options: CrewaiBridgeOptions): A
       runId: context.identity.runId,
       agentId: context.identity.agentId,
     });
-  } else if (outcome.answer.trim() !== "") {
+  } else if (budgetExhausted) {
+    yield arenaErrorEvent({
+      pipeline: label,
+      workspace: workspaceName,
+      message: new StepBudgetExhaustedError(config.max_steps).message,
+      turn: context.turn,
+      runId: context.identity.runId,
+      agentId: context.identity.agentId,
+    });
+  }
+  if (outcome.ok && outcome.answer.trim() !== "") {
     // The crew's own output must reach the answer channel: role speech rides the
     // reflect channel (critiques must never win answer extraction), and extraction
     // reads the thought channel — without this the column would complete with an
@@ -257,7 +270,7 @@ export async function* runCrewaiFrameworkBridge(options: CrewaiBridgeOptions): A
     pipeline: label,
     workspace: workspaceName,
     metrics: buildMetrics(tracker, {
-      success: outcome.ok,
+      success: outcome.ok && !budgetExhausted,
       durationMs: context.clock.now() - started,
       toolCalls: stats.toolCalls,
       steps: stats.turns,

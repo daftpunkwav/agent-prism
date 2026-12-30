@@ -34,7 +34,17 @@ import {
   type AgentExecutionContext,
 } from "@agentprism/harness";
 import { buildMetrics } from "@agentprism/telemetry";
-import { collectPriorToolNames, executeToolCalls, isToolBatchMessage, eventOf, formatCapabilityPluginIds, parseScoreVerdict, stepBudgetFor, totWidth } from "@agentprism/driver-run-support";
+import {
+  collectPriorToolNames,
+  executeToolCalls,
+  isToolBatchMessage,
+  eventOf,
+  formatCapabilityPluginIds,
+  parseScoreVerdict,
+  StepBudgetExhaustedError,
+  stepBudgetFor,
+  totWidth,
+} from "@agentprism/driver-run-support";
 import {
   COT_PLAN_SUFFIX,
   DIRECT_PLAN_SUFFIX,
@@ -57,7 +67,21 @@ export function replanBudgetFor(reasoning: string): number {
   return reasoning === "reflexion" ? 2 : 1;
 }
 
-async function invokePlanner(context: AgentExecutionContext, system: string, user: string): Promise<string> {
+function invalidPlannerReply(detail: string): Error {
+  const error = new Error(detail);
+  error.name = "PlannerResponseError";
+  return error;
+}
+
+async function invokePlanner(
+  context: AgentExecutionContext,
+  system: string,
+  user: string,
+  stats: { step: number; turns: number; toolCalls: number },
+  maxSteps: number,
+): Promise<string> {
+  if (stats.turns >= maxSteps) throw new StepBudgetExhaustedError(context.config.max_steps);
+  stats.turns += 1;
   const prepared = applyContextPipeline(
     [
       { role: "system", content: `${system}${PLAN_PHASE_SUFFIX}` },
@@ -79,28 +103,29 @@ async function invokePlanner(context: AgentExecutionContext, system: string, use
  * independent candidate calls, each scored by its own call, argmax winner),
  * reflexion plans directly (its budget shows up as extra replans instead).
  */
-async function plannerPass(context: AgentExecutionContext, system: string, user: string): Promise<string> {
+async function plannerPass(
+  context: AgentExecutionContext,
+  system: string,
+  user: string,
+  stats: { step: number; turns: number; toolCalls: number },
+  maxSteps: number,
+): Promise<string> {
   const reasoning = context.config.reasoning;
+  const invoke = (prompt: string): Promise<string> => invokePlanner(context, system, prompt, stats, maxSteps);
   if (reasoning === "tot") {
     const width = totWidth();
     const candidates: string[] = [];
     for (let index = 0; index < width; index += 1) {
-      const candidate = await invokePlanner(
-        context,
-        system,
-        `${user}${planBranchPrompt(index, width)}`,
-      );
+      const candidate = (await invoke(`${user}${planBranchPrompt(index, width)}`)).trim();
       if (candidate !== "") candidates.push(candidate);
     }
-    if (candidates.length === 0) return "";
+    if (candidates.length === 0) throw invalidPlannerReply("planner returned no candidate plans");
     const scores: number[] = [];
     for (const candidate of candidates) {
-      const verdict = await invokePlanner(
-        context,
-        system,
-        planScorePrompt(user, candidate),
-      );
-      scores.push(parseScoreVerdict(verdict) ?? 0);
+      const verdict = await invoke(planScorePrompt(user, candidate));
+      const score = parseScoreVerdict(verdict);
+      if (score === null) throw invalidPlannerReply("planner score reply was not parseable");
+      scores.push(score);
     }
     let best = 0;
     for (let index = 1; index < scores.length; index += 1) {
@@ -109,17 +134,13 @@ async function plannerPass(context: AgentExecutionContext, system: string, user:
     return candidates[best] ?? "";
   }
   if (reasoning === "cot_tool") {
-    return invokePlanner(
-      context,
-      system,
-      `${user}${COT_PLAN_SUFFIX}`,
-    );
+    const plan = (await invoke(`${user}${COT_PLAN_SUFFIX}`)).trim();
+    if (plan === "") throw invalidPlannerReply("planner returned an empty plan");
+    return plan;
   }
-  return invokePlanner(
-    context,
-    system,
-    `${user}${DIRECT_PLAN_SUFFIX}`,
-  );
+  const plan = (await invoke(`${user}${DIRECT_PLAN_SUFFIX}`)).trim();
+  if (plan === "") throw invalidPlannerReply("planner returned an empty plan");
+  return plan;
 }
 
 /** Streams one executor turn; yields events plus the completed assistant message. */
@@ -193,7 +214,7 @@ export class PlanExecuteDriver implements AgentDriver {
       yield arenaErrorEvent({
         pipeline: label,
         workspace: workspaceName,
-        message: sanitizeErrorMessage(error),
+        message: error instanceof StepBudgetExhaustedError ? error.message : sanitizeErrorMessage(error),
         turn: context.turn,
         timestamp: context.clock.now(),
         agentId: context.identity.agentId,
@@ -244,13 +265,9 @@ export class PlanExecuteDriver implements AgentDriver {
       workspace: workspaceName,
     });
 
+    const maxSteps = stepBudgetFor(config.max_steps);
     let plan = "";
-    try {
-      plan = await plannerPass(context, system, user);
-    } catch (error) {
-      if ((error as Error)?.name === "AbortError") throw error;
-      plan = "";
-    }
+    plan = await plannerPass(context, system, user, stats, maxSteps);
     const state: ExecutorState = { quietTurns: 0, replansLeft: replanBudgetFor(config.reasoning) };
     const messages: LlmMessage[] = buildInitialMessages(
       system,
@@ -261,7 +278,7 @@ export class PlanExecuteDriver implements AgentDriver {
       yield eventOf({ type: "reflect", pipeline: label, step: 0, content: `[Plan-Execute plan]\n${plan}`, workspace: workspaceName });
     }
 
-    const maxSteps = stepBudgetFor(config.max_steps);
+    let finishedNaturally = false;
     while (stats.turns < maxSteps) {
       let response: LlmAssistantMessage | null = null;
       for await (const item of streamExecutorTurn(context, messages, stats, retrieveSnippets)) {
@@ -278,31 +295,33 @@ export class PlanExecuteDriver implements AgentDriver {
         state.quietTurns += 1;
         if (state.quietTurns >= 2 && state.replansLeft > 0) {
           state.replansLeft -= 1;
-          let revised = "";
-          try {
-            const replanned = await context.llm.invoke(
-              applyContextPipeline(
-                [...messages, { role: "user", content: REPLAN_INSTRUCTION }],
-                config.context,
-                { retrieveSnippets, analytics: context.contextAnalytics, ...context.contextTuning },
-              ),
-              { signal: context.signal },
-            );
-            recordAdapterUsage(replanned.usage, context.tracker);
-            revised = replanned.text.trim();
-          } catch (error) {
-            if ((error as Error)?.name === "AbortError") throw error;
-            revised = "";
+          if (stats.turns >= maxSteps) throw new StepBudgetExhaustedError(config.max_steps);
+          stats.turns += 1;
+          const replanned = await context.llm.invoke(
+            applyContextPipeline(
+              [...messages, { role: "user", content: REPLAN_INSTRUCTION }],
+              config.context,
+              { retrieveSnippets, analytics: context.contextAnalytics, ...context.contextTuning },
+            ),
+            { signal: context.signal },
+          );
+          recordAdapterUsage(replanned.usage, context.tracker);
+          const revised = replanned.text.trim();
+          if (revised === "") {
+            const error = new Error("replan returned an empty plan");
+            error.name = "PlannerResponseError";
+            throw error;
           }
-          if (revised !== "") {
-            plan = revised;
-            messages.push({ role: "user", content: revisedPlanMount(revised) });
-            yield eventOf({ type: "reflect", pipeline: label, step: stats.step, content: `[Plan-Execute replan]\n${revised}`, workspace: workspaceName });
-          }
+          plan = revised;
+          messages.push({ role: "user", content: revisedPlanMount(revised) });
+          yield eventOf({ type: "reflect", pipeline: label, step: stats.step, content: `[Plan-Execute replan]\n${revised}`, workspace: workspaceName });
           state.quietTurns = 0;
           continue;
         }
-        if (state.quietTurns >= 3) break;
+        if (state.quietTurns >= 3) {
+          finishedNaturally = true;
+          break;
+        }
         continue;
       }
       state.quietTurns = 0;
@@ -312,6 +331,9 @@ export class PlanExecuteDriver implements AgentDriver {
         if (isToolBatchMessage(item)) messages.push(item);
         else yield item;
       }
+    }
+    if (!finishedNaturally && stats.turns >= maxSteps) {
+      throw new StepBudgetExhaustedError(config.max_steps);
     }
 
     yield completeEvent({

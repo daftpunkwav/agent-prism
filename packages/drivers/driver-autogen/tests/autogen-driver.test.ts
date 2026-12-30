@@ -148,15 +148,44 @@ describe("AutogenDriver", () => {
     expect(complete?.metrics?.success).toBe(true);
   });
 
-  it("falls back to the coder when the selection reply is garbage", async () => {
+  it("fails the column when the selection reply names no participant", async () => {
     const llm = stubLlm(
       ["the task looks fine"],
       [{ text: "doing the work now" }],
     );
     const events = await collect(new AutogenDriver(), contextWith(llm));
-    expect(extractAnswerFromEvents(events)).toBe("doing the work now");
+    expect(extractAnswerFromEvents(events)).toBe("");
+    expect(events.some((event) => event.type === "error" && event.message.includes("SpeakerSelectionError"))).toBe(true);
     const complete = events.find((event) => event.type === "complete");
-    expect(complete?.metrics?.success).toBe(true);
+    expect(complete?.metrics?.success).toBe(false);
+  });
+
+  it("fails the column when the selection call throws", async () => {
+    let streamCalls = 0;
+    const llm: LlmAdapter = {
+      invoke: async () => {
+        throw new Error("selection down");
+      },
+      async *stream(): AsyncGenerator<LlmStreamPart> {
+        streamCalls += 1;
+      },
+    };
+    const events = await collect(new AutogenDriver(), contextWith(llm));
+    expect(streamCalls).toBe(0);
+    expect(events.some((event) => event.type === "error")).toBe(true);
+    const complete = events.find((event) => event.type === "complete");
+    expect(complete?.metrics?.success).toBe(false);
+  });
+
+  it("reports an unsuccessful complete when max_steps stops the group chat", async () => {
+    const llm = stubLlm(["coder"], [{ text: "working", toolCalls: [{ id: "c1", name: "read", args: {} }] }]);
+    const context = contextWith(llm);
+    context.config = PipelineConfigSchema.parse({ label: "col", harness: "bare", max_steps: 2 });
+    const events = await collect(new AutogenDriver(), context);
+    expect(events.some((event) => event.type === "error" && event.message.includes("step budget exhausted"))).toBe(true);
+    const complete = events.find((event) => event.type === "complete");
+    expect(complete?.metrics?.steps).toBe(2);
+    expect(complete?.metrics?.success).toBe(false);
   });
 
   it("grants reflexion one extra reviewer speech", () => {

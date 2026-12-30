@@ -209,17 +209,45 @@ describe("CrewAIDriver hierarchical process", () => {
     }
   });
 
-  it("falls back to the final reviewer when the manager reply is unparsable", async () => {
+  it("fails the column when the manager reply is unparsable", async () => {
     vi.stubEnv("ARENA_CREWAI_PROCESS", "hierarchical");
     try {
-      const llm = stubLlm(
-        ["huh"],
-        [{ text: "final: all verified" }],
-      );
+      let streamCalls = 0;
+      const base = stubLlm(["huh"], [{ text: "final: all verified" }]);
+      const llm: LlmAdapter = {
+        invoke: (messages, options) => base.invoke(messages, options),
+        async *stream(messages, options) {
+          streamCalls += 1;
+          yield* base.stream(messages, options);
+        },
+      };
       const events = await collect(new CrewAIDriver(), contextWith(llm));
-      expect(extractAnswerFromEvents(events)).toBe("final: all verified");
+      expect(streamCalls).toBe(0);
+      expect(events.some((e) => e.type === "error" && e.message.includes("ManagerResponseError"))).toBe(true);
       const complete = events.find((event) => event.type === "complete");
-      expect(complete?.metrics?.success).toBe(true);
+      expect(complete?.metrics?.success).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("fails the column when the manager call throws", async () => {
+    vi.stubEnv("ARENA_CREWAI_PROCESS", "hierarchical");
+    try {
+      let streamCalls = 0;
+      const llm: LlmAdapter = {
+        invoke: async () => {
+          throw new Error("manager down");
+        },
+        async *stream(): AsyncGenerator<LlmStreamPart> {
+          streamCalls += 1;
+        },
+      };
+      const events = await collect(new CrewAIDriver(), contextWith(llm));
+      expect(streamCalls).toBe(0);
+      expect(events.some((e) => e.type === "error")).toBe(true);
+      const complete = events.find((event) => event.type === "complete");
+      expect(complete?.metrics?.success).toBe(false);
     } finally {
       vi.unstubAllEnvs();
     }
@@ -244,6 +272,37 @@ describe("CrewAIDriver hierarchical process", () => {
       // One coder worker turn plus one closing reviewer pass; no duplicate reviewer.
       expect(streamCalls).toBe(2);
       expect(extractAnswerFromEvents(events)).toBe("final answer: crew done");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
+
+describe("CrewAIDriver budget exhaustion", () => {
+  it("fails when sequential workers spend max_steps without a tool-free answer", async () => {
+    const llm = stubLlm([], [{ text: "still working", toolCalls: [{ id: "c1", name: "read", args: {} }] }]);
+    const context = contextWith(llm);
+    context.config = PipelineConfigSchema.parse({ label: "col", harness: "bare", max_steps: 2 });
+    const events = await collect(new CrewAIDriver(), context);
+    expect(events.some((e) => e.type === "error" && e.message.includes("step budget exhausted"))).toBe(true);
+    const complete = events.find((e) => e.type === "complete");
+    expect(complete?.metrics?.steps).toBe(2);
+    expect(complete?.metrics?.success).toBe(false);
+  });
+
+  it("fails when the hierarchical crew exhausts max_steps before the reviewer closes", async () => {
+    vi.stubEnv("ARENA_CREWAI_PROCESS", "hierarchical");
+    try {
+      const llm = stubLlm(
+        ['{"role":"coder","task":"implement it"}', CREW_COMPLETE_KEYWORD],
+        [{ text: "still working", toolCalls: [{ id: "c1", name: "read", args: {} }] }],
+      );
+      const context = contextWith(llm);
+      context.config = PipelineConfigSchema.parse({ label: "col", harness: "bare", max_steps: 3 });
+      const events = await collect(new CrewAIDriver(), context);
+      expect(events.some((e) => e.type === "error" && e.message.includes("step budget exhausted"))).toBe(true);
+      const complete = events.find((e) => e.type === "complete");
+      expect(complete?.metrics?.success).toBe(false);
     } finally {
       vi.unstubAllEnvs();
     }

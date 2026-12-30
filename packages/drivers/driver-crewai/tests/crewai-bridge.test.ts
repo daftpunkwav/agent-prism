@@ -73,7 +73,8 @@ describe("runCrewaiFrameworkBridge", () => {
     expect(note).toBeDefined();
     const complete = events.at(-1);
     expect(complete?.type).toBe("complete");
-    expect(complete?.metrics?.success).toBe(true);
+    expect(complete?.metrics?.success).toBe(false);
+    expect(events.some((event) => event.type === "error" && event.message.includes("step budget exhausted"))).toBe(true);
     // The crew's own final output closes the thought channel: role speech rides
     // reflect, so without it the column would report an empty answer.
     expect(extractAnswerFromEvents(events)).toBe("flood done");

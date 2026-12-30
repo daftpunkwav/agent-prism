@@ -20,11 +20,16 @@ async function reactNode(state: AgentStateType, deps: ReasoningGraphDeps): Promi
   return { messages: [response], step_count: (state.step_count ?? 0) + 1 };
 }
 
-function reactShouldContinue(state: AgentStateType): "tools" | typeof END {
-  if (stepBudgetExhausted(state)) return END;
+function reactShouldContinue(state: AgentStateType, deps: ReasoningGraphDeps): "tools" | typeof END {
   const messages = state.messages ?? [];
   const lastMessage = messages[messages.length - 1];
-  if (hasToolCalls(lastMessage)) return "tools";
+  if (hasToolCalls(lastMessage)) {
+    if (stepBudgetExhausted(state)) {
+      deps.onStepBudgetExhausted?.();
+      return END;
+    }
+    return "tools";
+  }
   return END;
 }
 
@@ -39,7 +44,7 @@ export function buildReactGraph(deps: ReasoningGraphDeps) {
     .addNode("agent", (state: AgentStateType, config) => reactNode(state, withNodeConfig(deps, config)))
     .addNode("tools", (state: AgentStateType) => reactToolNode(state, deps))
     .addEdge("tools", "agent")
-    .addConditionalEdges("agent", (state: AgentStateType) => reactShouldContinue(state), { tools: "tools", [END]: END });
+    .addConditionalEdges("agent", (state: AgentStateType) => reactShouldContinue(state, deps), { tools: "tools", [END]: END });
   graph.addEdge(START, "agent");
   return graph;
 }

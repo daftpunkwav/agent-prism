@@ -53,6 +53,8 @@ export interface ReasoningGraphDeps {
   /** Harness level for the tool drift guard ("bare" disables the guard). */
   harness?: string;
   signal?: AbortSignal;
+  /** Fires when the node/router refuses a required model call because max_steps is spent. */
+  onStepBudgetExhausted?: () => void;
   /** Runnable config so nested model.stream() is visible to graph.streamEvents. */
   runnableConfig?: RunnableConfig;
   /**

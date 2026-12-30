@@ -85,6 +85,7 @@ describe("executeToolCalls authorization", () => {
     expect(outputs).toHaveLength(1);
     expect(outputs[0]).toMatchObject({ role: "tool", name: "ghost" });
     expect(String((outputs[0] as { content: string }).content)).toContain("not authorized");
+    expect(String((outputs[0] as { content: string }).content)).toContain("[Task anchor]");
     expect(execute).not.toHaveBeenCalled();
   });
 
@@ -95,7 +96,8 @@ describe("executeToolCalls authorization", () => {
       assistantWithCalls({ name: "READ" }),
     );
     expect(execute).toHaveBeenCalledWith("read", {}, expect.anything());
-    expect(outputs.at(-1)).toMatchObject({ role: "tool", name: "read", content: "done" });
+    expect(outputs.at(-1)).toMatchObject({ role: "tool", name: "read" });
+    expect(String((outputs.at(-1) as { content: string }).content)).toContain("done");
   });
 });
 
@@ -108,8 +110,13 @@ describe("executeToolCalls execution", () => {
     );
     expect(outputs.map((o) => (o as { type?: string }).type ?? "tool")).toEqual(["action", "observation", "tool"]);
     expect(outputs[1]).toMatchObject({ type: "observation", result: "file body" });
-    // The observation is capped for display; the ToolMessage keeps the raw result.
-    expect(outputs[2]).toMatchObject({ role: "tool", content: "file body" });
+    // The observation stays raw for display; the model-facing ToolMessage carries
+    // the shared task anchor just like the LangChain/LangGraph/OpenAI bridges.
+    expect(outputs[2]).toMatchObject({ role: "tool" });
+    const toolMessage = outputs[2] as { content: string };
+    expect(toolMessage.content).toContain("file body");
+    expect(toolMessage.content).toContain("[Task anchor]");
+    expect(toolMessage.content).toContain("q");
   });
 
   it("emits a file_diff event when the tool reports one", async () => {

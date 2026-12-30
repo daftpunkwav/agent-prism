@@ -36,6 +36,7 @@ import {
   eventOf,
   runChildBridge,
   executeToolCalls,
+  StepBudgetExhaustedError,
   stepBudgetFor,
   priorToolNamesFromWire,
   resolveBridgeScript,
@@ -93,6 +94,7 @@ export async function* runAutogenFrameworkBridge(options: AutogenBridgeOptions):
   // History belongs to the conversation's first completion: the framework's own
   // transcript carries every later turn (see withHistory).
   let firstCompletion = true;
+  let budgetExhausted = false;
   // Tool names the last transcript already carried. At tool_request time the
   // current batch is not in it yet, so this is exactly the "prior calls" list the
   // drift guard compares against on every other backend.
@@ -110,6 +112,7 @@ export async function* runAutogenFrameworkBridge(options: AutogenBridgeOptions):
         // stops paying for completions and pushes the chat to wrap up (the same
         // enforcement the crewai bridge applies for its unbounded child). The
         // completion keeps the JSON envelope protocol: real bootstraps parse it.
+        budgetExhausted = true;
         return JSON.stringify({ content: BRIDGE_BUDGET_EXHAUSTED_NOTE, toolCalls: [] });
       }
       stats.turns += 1;
@@ -245,12 +248,21 @@ export async function* runAutogenFrameworkBridge(options: AutogenBridgeOptions):
       runId: context.identity.runId,
       agentId: context.identity.agentId,
     });
+  } else if (budgetExhausted) {
+    yield arenaErrorEvent({
+      pipeline: label,
+      workspace: workspaceName,
+      message: new StepBudgetExhaustedError(config.max_steps).message,
+      turn: context.turn,
+      runId: context.identity.runId,
+      agentId: context.identity.agentId,
+    });
   }
   yield completeEvent({
     pipeline: label,
     workspace: workspaceName,
     metrics: buildMetrics(tracker, {
-      success: outcome.ok,
+      success: outcome.ok && !budgetExhausted,
       durationMs: context.clock.now() - started,
       toolCalls: stats.toolCalls,
       steps: stats.turns,

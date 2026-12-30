@@ -29,6 +29,17 @@ export function parseSpeakerSelection(text: string): GroupChatSpeaker {
   return /reviewer/i.test(text) ? "reviewer" : "coder";
 }
 
+/**
+ * Strict variant for the driver loop: an explicit participant name is required.
+ * Mentions of both names keep the historical reviewer preference; replies that
+ * name neither return null so the caller can fail the run instead of silently
+ * selecting the coder.
+ */
+export function parseSpeakerSelectionStrict(text: string): GroupChatSpeaker | null {
+  if (!/\b(?:coder|reviewer)\b/i.test(text)) return null;
+  return /reviewer/i.test(text) ? "reviewer" : "coder";
+}
+
 /** True when a reviewer message terminates the chat. */
 export function isTerminationMessage(text: string): boolean {
   return text.includes(AUTOGEN_TERMINATE_KEYWORD);

@@ -32,6 +32,19 @@ export interface RunState {
   /** Step number announced by on_chat_model_start; thinking/text chunks of that call attach to it without incrementing. */
   pendingStep: number | null;
   workspaceName: string;
+  /**
+   * Per-model-run open blocks for concurrent LangGraph subagent streams, keyed by
+   * LangChain run_id. Legacy events without a run_id keep using the scalar fields above.
+   */
+  modelStreams?: Map<
+    string,
+    {
+      pendingStep: number | null;
+      streamingStep: number | null;
+      thinkingStep: number | null;
+      streamedText: string;
+    }
+  >;
 }
 
 /**
@@ -55,7 +68,17 @@ export function createRunState(label: string, tracker: TokenTracker, clock: Cloc
     thinkingStep: null,
     pendingStep: null,
     workspaceName: "",
+    modelStreams: new Map(),
   };
+}
+
+function runIdOf(rawEvent: Record<string, unknown>): string | null {
+  return typeof rawEvent.run_id === "string" && rawEvent.run_id !== "" ? rawEvent.run_id : null;
+}
+
+function modelStreams(state: RunState) {
+  state.modelStreams ??= new Map();
+  return state.modelStreams;
 }
 
 function normalizeArgs(input: unknown): Record<string, unknown> {
@@ -225,14 +248,15 @@ export function emitStreamEvent(state: RunState, rawEvent: unknown, options: Str
   const event = (rawEvent ?? {}) as Record<string, unknown>;
   const kind = typeof event.event === "string" ? event.event : "";
   const data = (event.data ?? {}) as Record<string, unknown>;
+  const runId = runIdOf(event);
 
   switch (kind) {
     case "on_chat_model_start":
-      return onChatModelStart(state, data);
+      return onChatModelStart(state, data, runId);
     case "on_chat_model_stream":
-      return onChatModelStream(state, data);
+      return onChatModelStream(state, data, runId);
     case "on_chat_model_end":
-      return onChatModelEnd(state, data);
+      return onChatModelEnd(state, data, event, runId);
     case "on_tool_start":
       return onToolStart(state, data, event, options.nodeName ?? "");
     case "on_tool_end":
@@ -247,8 +271,24 @@ export function emitStreamEvent(state: RunState, rawEvent: unknown, options: Str
 }
 
 /** Model call started: announce the step before the first token so buffered providers never leave the column silent. */
-function onChatModelStart(state: RunState, _data: Record<string, unknown>): ArenaEvent[] {
+function onChatModelStart(state: RunState, _data: Record<string, unknown>, runId: string | null): ArenaEvent[] {
   const events: ArenaEvent[] = [];
+  if (runId !== null) {
+    const streams = modelStreams(state);
+    const previous = streams.get(runId);
+    if (previous !== undefined && previous.streamingStep !== null) {
+      events.push(eventOf({ type: "thought_end", pipeline: state.label, step: previous.streamingStep, content: "" }));
+    }
+    state.step += 1;
+    streams.set(runId, {
+      pendingStep: state.step,
+      streamingStep: null,
+      thinkingStep: null,
+      streamedText: "",
+    });
+    events.push(eventOf({ type: "step_start", pipeline: state.label, step: state.step }));
+    return events;
+  }
   if (state.streamingStep !== null) {
     events.push(thoughtEnd(state));
   }
@@ -259,10 +299,28 @@ function onChatModelStart(state: RunState, _data: Record<string, unknown>): Aren
   return events;
 }
 
-function onChatModelStream(state: RunState, data: Record<string, unknown>): ArenaEvent[] {
+function onChatModelStream(state: RunState, data: Record<string, unknown>, runId: string | null): ArenaEvent[] {
   const events: ArenaEvent[] = [];
   const label = state.label;
   const { thinking, text } = extractChunkParts(data.chunk);
+  if (runId !== null) {
+    const streams = modelStreams(state);
+    let entry = streams.get(runId);
+    if (entry === undefined) {
+      entry = { pendingStep: null, streamingStep: null, thinkingStep: null, streamedText: "" };
+      streams.set(runId, entry);
+    }
+    if (thinking !== "") {
+      const thinkingStep = entry.thinkingStep ?? (entry.thinkingStep = entry.pendingStep ?? ++state.step);
+      events.push(eventOf({ type: "thinking", pipeline: label, step: thinkingStep, content: thinking }));
+    }
+    if (text !== "") {
+      const streamingStep = entry.streamingStep ?? (entry.streamingStep = entry.pendingStep ?? ++state.step);
+      entry.streamedText += text;
+      events.push(eventOf({ type: "thought_delta", pipeline: label, step: streamingStep, content: text }));
+    }
+    return events;
+  }
   if (thinking !== "") {
     if (state.thinkingStep === null) {
       state.thinkingStep = state.pendingStep;
@@ -286,16 +344,38 @@ function onChatModelStream(state: RunState, data: Record<string, unknown>): Aren
   return events;
 }
 
-function onChatModelEnd(state: RunState, data: Record<string, unknown>): ArenaEvent[] {
+function onChatModelEnd(
+  state: RunState,
+  data: Record<string, unknown>,
+  rawEvent: Record<string, unknown>,
+  runId: string | null,
+): ArenaEvent[] {
   const events: ArenaEvent[] = [];
   // One completed model call = one turn, same accounting as the native driver's turns
   state.turns += 1;
-  state.pendingStep = null;
   const usage = extractLlmUsage(data);
   if (usage !== null) {
     state.tracker.addUsage(usage);
     events.push(tokenUpdateEvent({ pipeline: state.label, token_stats: state.tracker.asDict(), workspace: state.workspaceName }));
   }
+  if (runId !== null) {
+    const streams = modelStreams(state);
+    const entry = streams.get(runId);
+    if (entry === undefined) return events;
+    const whole = modelOutputText(rawEvent);
+    let streamingStep = entry.streamingStep;
+    if (whole !== "" && !entry.streamedText.includes(whole)) {
+      streamingStep ??= entry.pendingStep ?? ++state.step;
+      entry.streamingStep = streamingStep;
+      events.push(eventOf({ type: "thought_delta", pipeline: state.label, step: streamingStep, content: whole }));
+    }
+    if (streamingStep !== null) {
+      events.push(eventOf({ type: "thought_end", pipeline: state.label, step: streamingStep, content: "" }));
+    }
+    streams.delete(runId);
+    return events;
+  }
+  state.pendingStep = null;
   if (state.streamingStep !== null) {
     events.push(thoughtEnd(state));
   }

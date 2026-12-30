@@ -40,7 +40,7 @@ function readTool(): ToolDefinition {
   };
 }
 
-function contextWith(llm: LlmAdapter, reasoning: string = "react"): AgentExecutionContext {
+function contextWith(llm: LlmAdapter, reasoning: string = "react", maxSteps: number = 5): AgentExecutionContext {
   const registry = new MapToolRegistry();
   const tool = readTool();
   registry.register(tool);
@@ -53,7 +53,7 @@ function contextWith(llm: LlmAdapter, reasoning: string = "react"): AgentExecuti
   };
   return {
     identity: { agentId: "a", runId: "r" },
-    config: PipelineConfigSchema.parse({ label: "col", harness: "bare", max_steps: 5, reasoning }),
+    config: PipelineConfigSchema.parse({ label: "col", harness: "bare", max_steps: maxSteps, reasoning }),
     question: "write hi.txt",
     history: [],
     turn: 1,
@@ -79,7 +79,7 @@ describe("PlanExecuteDriver", () => {
       { text: "working", toolCalls: [{ id: "c1", name: "read", args: { path: "hi.txt" } }] },
       { text: "done" },
     ]);
-    const events = await collect(new PlanExecuteDriver(), contextWith(llm));
+    const events = await collect(new PlanExecuteDriver(), contextWith(llm, "react", 8));
     const types = events.map((e) => e.type);
     expect(types).toContain("reflect");
     expect(types).toContain("action");
@@ -94,11 +94,13 @@ describe("PlanExecuteDriver", () => {
     // plus the stall replan the looping tail provokes (111/22 each).
     expect(complete?.metrics?.input_tokens).toBe(222);
     expect(complete?.metrics?.output_tokens).toBe(44);
+    // Planner + replan + five executor turns, all counted.
+    expect(complete?.metrics?.steps).toBe(8);
   });
 
   it("repl meanwhile on stalled quiet turns exactly once", async () => {
     const llm = stubLlm(["1. Step one", "1. Revised step"], [{ text: "thinking aloud" }, { text: "still thinking" }, { text: "final" }]);
-    const events = await collect(new PlanExecuteDriver(), contextWith(llm));
+    const events = await collect(new PlanExecuteDriver(), contextWith(llm, "react", 10));
     const reflects = events.filter((e) => e.type === "reflect").map((e) => e.content);
     expect(reflects.some((c) => c.includes("[Plan-Execute plan]"))).toBe(true);
     expect(reflects.some((c) => c.includes("[Plan-Execute replan]"))).toBe(true);
@@ -109,14 +111,54 @@ describe("PlanExecuteDriver", () => {
     expect(complete?.metrics?.output_tokens).toBe(44);
   });
 
-  it("runs without a plan when the planner fails", async () => {
+  it("fails with an explicit planner error instead of running without a plan", async () => {
+    let streamCalls = 0;
     const llm: LlmAdapter = {
       async invoke(): Promise<LlmInvokeResult> { throw new Error("planner down"); },
-      async *stream(_messages: LlmMessage[]): AsyncGenerator<LlmStreamPart> { yield { text: "direct answer" }; },
+      async *stream(_messages: LlmMessage[]): AsyncGenerator<LlmStreamPart> {
+        streamCalls += 1;
+        yield { text: "direct answer" };
+      },
     };
     const events = await collect(new PlanExecuteDriver(), contextWith(llm));
     expect(events.some((e) => e.type === "reflect")).toBe(false);
-    expect(events.some((e) => e.type === "complete")).toBe(true);
+    expect(streamCalls).toBe(0);
+    expect(events.some((e) => e.type === "error" && e.message.includes("Error"))).toBe(true);
+    const complete = events.find((e) => e.type === "complete");
+    expect(complete?.metrics?.success).toBe(false);
+  });
+
+  it("counts planner calls against max_steps and never overshoots", async () => {
+    vi.stubEnv("ARENA_TOT_WIDTH", "2");
+    try {
+      let invokes = 0;
+      const llm: LlmAdapter = {
+        async invoke(): Promise<LlmInvokeResult> {
+          invokes += 1;
+          return { text: `Plan ${invokes}`, toolCalls: [] };
+        },
+        async *stream(): AsyncGenerator<LlmStreamPart> {},
+      };
+      const events = await collect(new PlanExecuteDriver(), contextWith(llm, "tot", 2));
+      expect(invokes).toBe(2);
+      expect(events.some((e) => e.type === "error" && e.message.includes("step budget exhausted"))).toBe(true);
+      const complete = events.find((e) => e.type === "complete");
+      expect(complete?.metrics?.success).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("fails when the executor spends the whole remaining budget without finishing", async () => {
+    const llm = stubLlm(["1. Step one"], [
+      { text: "working", toolCalls: [{ id: "c1", name: "read", args: {} }] },
+      { text: "still working", toolCalls: [{ id: "c2", name: "read", args: {} }] },
+    ]);
+    const events = await collect(new PlanExecuteDriver(), contextWith(llm, "react", 2));
+    const complete = events.find((e) => e.type === "complete");
+    expect(complete?.metrics?.steps).toBe(2);
+    expect(complete?.metrics?.success).toBe(false);
+    expect(events.some((e) => e.type === "error" && e.message.includes("step budget exhausted"))).toBe(true);
   });
 
   it("emits temp/model/max_steps in the Step-0 config banner", async () => {
@@ -129,10 +171,10 @@ describe("PlanExecuteDriver", () => {
   });
 
   it("records context analytics for the planner and every executor turn", async () => {
-    // One executor turn (max_steps=1): the seam records the planner pass plus the
-    // executor stream, so a fallback column's strategy-effectiveness log is real.
+    // One planner plus one executor turn (max_steps=2): the seam records both, so
+    // a fallback column's strategy-effectiveness log stays real.
     const context = contextWith(stubLlm(["1. Done"], [{ text: "final answer" }]));
-    context.config = PipelineConfigSchema.parse({ label: "col", harness: "bare", max_steps: 1 });
+    context.config = PipelineConfigSchema.parse({ label: "col", harness: "bare", max_steps: 2 });
     context.contextAnalytics = createContextAnalytics();
 
     await collect(new PlanExecuteDriver(), context);
@@ -180,7 +222,7 @@ describe("PlanExecuteDriver reasoning modes", () => {
           yield { text: "quiet" };
         },
       };
-      const events = await collect(new PlanExecuteDriver(), contextWith(llm, reasoning));
+      const events = await collect(new PlanExecuteDriver(), contextWith(llm, reasoning, 12));
       return events.filter((e) => e.type === "reflect" && e.content.includes("[Plan-Execute replan]")).length;
     }
     expect(await replanCount("react")).toBe(1);
