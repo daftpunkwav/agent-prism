@@ -820,6 +820,9 @@ importers:
       deepagents:
         specifier: ^1.17.3
         version: 1.17.3(37750f00dc5b70ec61751d1e8fe940d6)
+      langchain:
+        specifier: ^1.6.13
+        version: 1.6.13(@langchain/core@1.5.6(@opentelemetry/api@1.10.0)(openai@7.80.0(undici@8.14.1)(ws@8.23.4)(zod@4.6.7))(ws@8.23.4))(@opentelemetry/api@1.10.0)(openai@7.80.0(undici@8.14.1)(ws@8.23.4)(zod@4.6.7))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(ws@8.23.4)
     devDependencies:
       '@agentprism/runtime':
         specifier: workspace:*

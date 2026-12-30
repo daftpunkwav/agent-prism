@@ -22,7 +22,7 @@ import type { Runnable } from "@langchain/core/runnables";
 import type { StructuredToolInterface } from "@langchain/core/tools";
 import type { ArenaEvent, PipelineConfig } from "@agentprism/contracts";
 import { PipelineConfigSchema } from "@agentprism/contracts";
-import type { AgentExecutionContext } from "@agentprism/harness";
+import { createContextAnalytics, type AgentExecutionContext } from "@agentprism/harness";
 import { WorkspaceRegistry } from "@agentprism/runtime";
 import { TokenTracker } from "@agentprism/telemetry";
 import { createBuiltinToolRegistry } from "@agentprism/tool-builtins";
@@ -82,6 +82,7 @@ type ScriptedTurn = { toolCall?: { id: string; name: string; args: Record<string
  */
 class ScriptedTurnsChatModel extends BaseChatModel {
   readonly seen: BaseMessage[][] = [];
+  readonly boundTools: string[][] = [];
   private turn = 0;
 
   constructor(private readonly steps: ScriptedTurn[]) {
@@ -92,8 +93,13 @@ class ScriptedTurnsChatModel extends BaseChatModel {
     return "scripted-turns";
   }
 
-  /** The deep-agent middleware binds tools; identity binding suffices for a script. */
-  override bindTools(): Runnable {
+  /** The deep-agent middleware binds tools; record names and identity-bind for the script. */
+  override bindTools(tools?: readonly { name?: unknown }[]): Runnable {
+    this.boundTools.push(
+      (tools ?? [])
+        .map((entry) => (typeof entry.name === "string" ? entry.name : ""))
+        .filter((name) => name !== ""),
+    );
     return this;
   }
 
@@ -139,6 +145,13 @@ class ScriptedTurnsChatModel extends BaseChatModel {
     }
     const text = step.text ?? "";
     yield new ChatGenerationChunk({ message: new AIMessageChunk({ content: text }), text });
+  }
+}
+
+/** Scripted model that reports a Claude ChatAnthropic identity for profile lookup. */
+class ProfileChatModel extends ScriptedTurnsChatModel {
+  override getName(): string {
+    return "ChatAnthropic";
   }
 }
 
@@ -216,6 +229,46 @@ describe("DeepAgentsDriver", () => {
     }
   });
 
+  it("mounts the planning middleware for a generic model", { timeout: 60_000 }, async () => {
+    const driver = new DeepAgentsDriver();
+    const model = new ScriptedTurnsChatModel([{ text: "The answer is 4." }]);
+    const context = executionContext(model);
+    try {
+      const events = await collect(driver.run(context));
+      expect(events.some((event) => event.type === "error")).toBe(false);
+      // write_todos comes from todoListMiddleware, which upstream only mounts
+      // for built-in Codex profiles; the driver must expose it to generic models.
+      expect(model.boundTools[0]).toContain("write_todos");
+    } finally {
+      context.cleanup();
+    }
+  });
+
+  it("applies the harness profile prompt to the declared general-purpose subagent", { timeout: 60_000 }, async () => {
+    const driver = new DeepAgentsDriver();
+    const model = new ProfileChatModel([
+      {
+        toolCall: {
+          id: "call_root",
+          name: "task",
+          args: { description: "Explain the deployment plan for service alpha.", subagent_type: "general-purpose" },
+        },
+      },
+      { text: "Subagent answer." },
+      { text: "Root answer." },
+    ]);
+    Object.assign(model, { model_name: "claude-sonnet-4-6" });
+    const context = executionContext(model, { question: "Explain the deployment plan for service alpha" });
+    try {
+      const events = await collect(driver.run(context));
+      expect(events.some((event) => event.type === "error")).toBe(false);
+      const subagentPrompt = JSON.stringify(model.seen[1] ?? []);
+      expect(subagentPrompt).toContain("<use_parallel_tool_calls>");
+    } finally {
+      context.cleanup();
+    }
+  });
+
   it("rejects a stack-exhausting model-supplied glob pattern before the matcher runs", { timeout: 60_000 }, async () => {
     const driver = new DeepAgentsDriver();
     // Short but 40 levels deep: trips the depth bound specifically while
@@ -279,6 +332,69 @@ describe("DeepAgentsDriver", () => {
       const terminal = events.at(-1);
       expect(terminal?.type).toBe("complete");
       expect((terminal as ArenaEvent & { metrics: { success: boolean } }).metrics.success).toBe(true);
+    } finally {
+      context.cleanup();
+    }
+  });
+
+  it("runs delegated general-purpose turns through the context pipeline and drift guard", { timeout: 60_000 }, async () => {
+    const driver = new DeepAgentsDriver();
+    const model = new ScriptedTurnsChatModel([
+      {
+        toolCall: {
+          id: "call_root",
+          name: "task",
+          args: {
+            description: "Find the deployment plan details for service alpha.",
+            subagent_type: "general-purpose",
+          },
+        },
+      },
+      // Subagent first call: allowed because no prior tool result exists yet.
+      { toolCall: { id: "call_sub_1", name: "glob", args: { pattern: "*.ts" } } },
+      // Subagent second call: long and unrelated to the task anchor, so the
+      // shared drift guard must reject it before the tool executes.
+      {
+        toolCall: {
+          id: "call_sub_2",
+          name: "bash",
+          args: { command: "echo zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz" },
+        },
+      },
+      { text: "Subagent done." },
+      { text: "Root done." },
+    ]);
+    const analytics = createContextAnalytics();
+    const executed: string[] = [];
+    const context = executionContext(model, {
+      config: PipelineConfigSchema.parse({ label: "col", harness: "verify" }),
+      question: "Explain the deployment plan for service alpha",
+      contextAnalytics: analytics,
+    });
+    const baseTools = context.tools;
+    context.tools = {
+      registry: baseTools.registry,
+      names: baseTools.names,
+      execute: async (name, args, options) => {
+        executed.push(name);
+        return baseTools.execute(name, args, options);
+      },
+    };
+    try {
+      const events = await collect(driver.run(context));
+      expect(events.some((event) => event.type === "error")).toBe(false);
+      // seen[3] is the next subagent model call after the blocked bash call.
+      const rejection = model.seen[3]
+        ?.filter((message): message is ToolMessage => message instanceof ToolMessage)
+        .find((message) => String(message.content).includes("Guard rejected: calling bash"));
+      expect(rejection).toBeDefined();
+      expect(executed).not.toContain("bash");
+      // Five model calls: root task, subagent glob, subagent write, subagent
+      // final, root final — every one must pass through the shared pipeline.
+      expect(analytics.usage.size).toBe(5);
+      expect(
+        analytics.effectiveness.effectiveness().find((row) => row.strategy === "sliding")?.applications,
+      ).toBe(5);
     } finally {
       context.cleanup();
     }
