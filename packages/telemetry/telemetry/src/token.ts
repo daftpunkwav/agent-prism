@@ -4,15 +4,28 @@
  *
  * Responsibilities:
  * - Prefer API-reported usage, fall back to character-based estimation
+ * - Keep cumulative totals separate from the latest session call's context snapshot
  * - Track context-window consumption ratios
  */
 
-import type { TokenStats } from "@agentprism/contracts";
+import { CHARS_PER_TOKEN, estimateTokensFromChars, type TokenStats } from "@agentprism/contracts";
 
-/** Rough token estimate: about 3 characters per token; empty strings count as 0. */
+/** Rough token estimate using the shared char-proxy divisor; empty strings count as 0. */
 function estimateTokens(text: string): number {
   if (text === "") return 0;
-  return Math.max(1, Math.floor(text.length / 3));
+  return estimateTokensFromChars(text.length, CHARS_PER_TOKEN);
+}
+
+/** Options controlling how one recorded call contributes to the tracker. */
+export interface AddUsageOptions {
+  /**
+   * Whether the call belongs to the ongoing conversation and therefore replaces
+   * the context snapshot. Auxiliary calls (verification, judging, reflection,
+   * harness evolution, structured finalization, delegated-run aggregation) still
+   * land in the cumulative totals but must not overwrite the context pressure
+   * reported for the session. Defaults to true.
+   */
+  updatesContext?: boolean;
 }
 
 /** Token accountant for one column run: API usage takes priority, estimates otherwise. */
@@ -25,6 +38,10 @@ export class TokenTracker {
   private estimatedInputTokens = 0;
   private inputFromApi = false;
   private outputFromApi = false;
+  /** Provider input tokens reported by the latest session call; null until one reports. */
+  private lastSessionInputTokens: number | null = null;
+  /** Provider output tokens reported by the latest session call. */
+  private lastSessionOutputTokens = 0;
 
   constructor(config: { contextWindow?: number; maxInputTokens?: number; maxOutputTokens?: number } = {}) {
     this.contextWindow = config.contextWindow ?? 128_000;
@@ -37,19 +54,27 @@ export class TokenTracker {
     this.estimatedInputTokens = estimateTokens(system) + estimateTokens(user);
   }
 
-  addUsage(usage: { inputTokens: number; outputTokens: number }): void {
+  addUsage(usage: { inputTokens: number; outputTokens: number }, options: AddUsageOptions = {}): void {
     // Choke point for all producers (extraction, judges): provider-reported usage is
     // untrusted input, so non-finite or negative values are ignored instead of poisoning totals.
-    if (Number.isFinite(usage.inputTokens) && usage.inputTokens > 0) {
+    const inputValid = Number.isFinite(usage.inputTokens) && usage.inputTokens > 0;
+    const outputValid = Number.isFinite(usage.outputTokens) && usage.outputTokens > 0;
+    if (inputValid) {
       this.inputTokens += usage.inputTokens;
       // Per-direction flags: an all-zero or one-sided report must not flip the other
       // direction away from its seed estimate (providers that never report usage would
       // otherwise collapse a parent column's input tokens to 0 after one nested call).
       this.inputFromApi = true;
     }
-    if (Number.isFinite(usage.outputTokens) && usage.outputTokens > 0) {
+    if (outputValid) {
       this.outputTokens += usage.outputTokens;
       this.outputFromApi = true;
+    }
+    if (options.updatesContext !== false) {
+      // A session call that omits prompt usage (providers that only report completion
+      // tokens) falls back to the seed estimate, matching the input side's contract.
+      this.lastSessionInputTokens = inputValid ? usage.inputTokens : null;
+      this.lastSessionOutputTokens = outputValid ? usage.outputTokens : 0;
     }
   }
 
@@ -61,8 +86,13 @@ export class TokenTracker {
     return this.effectiveInputTokens + this.outputTokens;
   }
 
+  /** Tokens occupying the context window on the latest session call. */
+  get contextTokens(): number {
+    return (this.lastSessionInputTokens ?? this.estimatedInputTokens) + this.lastSessionOutputTokens;
+  }
+
   get contextUsagePct(): number {
-    return roundPct(Math.min(100, (this.totalTokens / this.contextWindow) * 100));
+    return roundPct(Math.min(100, (this.contextTokens / this.contextWindow) * 100));
   }
 
   get inputUsagePct(): number {

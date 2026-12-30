@@ -418,7 +418,12 @@ export async function* runAgentExecution(
         else if (event.type === "error") lastError = event;
       }
       if (terminal !== null && terminal.metrics !== null) {
-        tracker.addUsage({ inputTokens: terminal.metrics.input_tokens, outputTokens: terminal.metrics.output_tokens });
+        // The nested run's terminal totals fold into the parent ledger, but the
+        // parent's context pressure stays with its own session calls.
+        tracker.addUsage(
+          { inputTokens: terminal.metrics.input_tokens, outputTokens: terminal.metrics.output_tokens },
+          { updatesContext: false },
+        );
         if (!terminal.metrics.success) {
           return { answer: "", failure: lastError?.message ?? "delegated run completed unsuccessfully" };
         }

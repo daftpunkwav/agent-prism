@@ -39,7 +39,7 @@ export async function finalizeStructuredAnswer(
     );
     // Same accounting contract as judge/reflect/evolve: the finalize is a real
     // LLM call, so its usage must reach the run's token tracker.
-    recordAdapterUsage(response.usage, context.tracker);
+    recordAdapterUsage(response.usage, context.tracker, { updatesContext: false });
     return parseStructuredFinalAnswer(response.text);
   } catch (error) {
     // Unsupported wire constraint or transient failure: the raw answer stands.

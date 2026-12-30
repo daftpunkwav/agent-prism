@@ -8,6 +8,7 @@
  */
 
 import { describe, expect, it, vi } from "vitest";
+import { TokenTracker } from "@agentprism/telemetry";
 import { verifyResult } from "../../src/verification/judge.js";
 
 function llmReplying(text: string) {
@@ -66,5 +67,24 @@ describe("verifyResult", () => {
       stream: vi.fn(),
     };
     await expect(verifyResult("q", "42", 0, aborting as never)).rejects.toThrow("stop");
+  });
+
+  it("books judge usage in the totals without replacing the session's context snapshot", async () => {
+    const tracker = new TokenTracker({ contextWindow: 1_000 });
+    tracker.addUsage({ inputTokens: 200, outputTokens: 20 });
+    const llm = {
+      invoke: vi.fn(async () => ({
+        text: '{"passed": true, "reason": "ok"}',
+        usage: { prompt_tokens: 900, completion_tokens: 90 },
+      })),
+      stream: vi.fn(),
+    };
+    const verdict = await verifyResult("q", "42", 0, llm as never, { tracker });
+    expect(verdict.passed).toBe(true);
+    const stats = tracker.asDict();
+    expect(stats.input_tokens).toBe(1_100);
+    expect(stats.output_tokens).toBe(110);
+    // Still the session's 200 + 20, not the judge prompt's 900 + 90.
+    expect(stats.context_usage_pct).toBe(22);
   });
 });

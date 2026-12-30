@@ -94,6 +94,60 @@ describe("runAgentExecution subagent delegation", () => {
     expect(result).toContain("(subagent failed: Error)");
   });
 
+  it("folds a child's terminal usage into the parent totals without replacing its context pressure", async () => {
+    const driver: AgentDriver = {
+      frameworkId: "usage-stub",
+      displayName: "UsageStub",
+      async *run(ctx: AgentExecutionContext): AsyncGenerator<ArenaEvent> {
+        if (!ctx.identity.agentId.endsWith("/sub")) {
+          await ctx.tools.execute("subagent", { task: "spend the child budget" });
+          return;
+        }
+        yield {
+          type: "complete",
+          pipeline: "col",
+          workspace: "",
+          content: "",
+          tool: "",
+          args: {},
+          result: "",
+          step: 0,
+          passed: null,
+          reason: "",
+          metrics: {
+            success: true,
+            duration_ms: 1,
+            input_tokens: 200_000,
+            output_tokens: 5_000,
+            total_tokens: 205_000,
+            tool_calls: 0,
+            steps: 1,
+            context_window: 128_000,
+            max_input_tokens: 120_000,
+            max_output_tokens: 96_000,
+            context_usage_pct: 100,
+            input_usage_pct: 100,
+          },
+          message: "",
+          token_stats: null,
+          turn: 0,
+          runId: "",
+          timestamp: 0,
+        } as ArenaEvent;
+      },
+    };
+    const events = await collect(testDeps(), testSpec(driver));
+    const metrics = events.at(-1)?.metrics;
+    expect(metrics?.success).toBe(true);
+    // The child's terminal usage is in the parent's cumulative ledger...
+    expect(metrics?.input_tokens).toBe(200_000);
+    expect(metrics?.output_tokens).toBe(5_000);
+    expect(metrics?.total_tokens).toBe(205_000);
+    // ...but its 205k tokens (larger than the 128k window) must not be read as
+    // the parent session's context pressure.
+    expect(metrics?.context_usage_pct).toBeLessThan(100);
+  });
+
   it("uses the terminal complete, not an intermediate retry error, as the child outcome", async () => {
     let result = "";
     let childAttempts = 0;
