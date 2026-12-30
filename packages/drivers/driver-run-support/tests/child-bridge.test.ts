@@ -3,12 +3,14 @@
  * @file child-bridge tests
  * @description Covers the NDJSON bridge engine with a fake bootstrap: event
  *              pass-through, tool round-trip, llm round-trip, final answer,
- *              the failure path when the child exits without one, and the
- *              abort path (kill + abort reason as the failure).
+ *              the failure paths (missing final, abort, oversized protocol
+ *              line, host handler failure), and the idle watchdog.
  */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
+  DEFAULT_BRIDGE_IDLE_TIMEOUT_MS,
+  DEFAULT_BRIDGE_MAX_LINE_BYTES,
   runChildBridge,
   type ChildBridgeOptions,
   type ChildBridgeOutcome,
@@ -54,7 +56,7 @@ describe("runChildBridge", () => {
     expect(outcome).toEqual({ ok: false, message: "framework exploded" });
   });
 
-  it("drops valid-JSON non-protocol lines and still lands the final answer", async () => {
+  it("drops non-JSON noise and valid-JSON non-protocol lines and still lands the final answer", async () => {
     // A bare `null` line used to throw inside the async handler (unhandled
     // rejection); the guard must skip it along with scalars and arrays.
     const outcome = await runChildBridge(baseOptions({ scenario: "junk" }));
@@ -119,6 +121,141 @@ describe("runChildBridge", () => {
     expect(outcome.ok).toBe(false);
     if (!outcome.ok) {
       expect(outcome.message).toContain("idle timeout");
+    }
+  }, 15_000);
+
+  it("arms the default idle watchdog when idleTimeoutMs is omitted", async () => {
+    const armed: number[] = [];
+    const realSetTimeout = globalThis.setTimeout;
+    const spy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+      handler: (...args: unknown[]) => void,
+      timeout?: number,
+      ...args: unknown[]
+    ) => {
+      if (typeof timeout === "number") armed.push(timeout);
+      return realSetTimeout(handler, timeout, ...args);
+    }) as typeof setTimeout);
+    try {
+      const outcome = await runChildBridge(baseOptions({ scenario: "silent" }));
+      expect(outcome.ok).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(armed).toContain(DEFAULT_BRIDGE_IDLE_TIMEOUT_MS);
+    // Fifteen minutes: above the bootstraps' 600 s request timeout.
+    expect(DEFAULT_BRIDGE_IDLE_TIMEOUT_MS).toBeGreaterThanOrEqual(15 * 60 * 1000);
+  });
+
+  it("disables the idle watchdog only when explicitly passed 0 or null", async () => {
+    const armed: number[] = [];
+    const realSetTimeout = globalThis.setTimeout;
+    const spy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+      handler: (...args: unknown[]) => void,
+      timeout?: number,
+      ...args: unknown[]
+    ) => {
+      if (typeof timeout === "number") armed.push(timeout);
+      return realSetTimeout(handler, timeout, ...args);
+    }) as typeof setTimeout);
+    try {
+      for (const idleTimeoutMs of [0, null] as const) {
+        const outcome = await runChildBridge({ ...baseOptions({ scenario: "silent" }), idleTimeoutMs });
+        expect(outcome.ok).toBe(false);
+        if (!outcome.ok) expect(outcome.message).toContain("without a final answer");
+      }
+    } finally {
+      spy.mockRestore();
+    }
+    expect(armed).not.toContain(DEFAULT_BRIDGE_IDLE_TIMEOUT_MS);
+  });
+
+  it("delivers a 2 MiB protocol line intact instead of slicing it into unparseable JSON", async () => {
+    const outcome = await runChildBridge(baseOptions({ scenario: "large-final" }));
+    expect(outcome.ok).toBe(true);
+    if (outcome.ok) expect(outcome.answer.length).toBe(2_000_000);
+  }, 30_000);
+
+  it("fails the session and kills the child when a protocol line exceeds maxLineBytes", async () => {
+    // Far above the historical 1 MiB cap, and configurable per session.
+    expect(DEFAULT_BRIDGE_MAX_LINE_BYTES).toBeGreaterThanOrEqual(16 * 1024 * 1024);
+    const outcome = await runChildBridge({
+      ...baseOptions({ scenario: "oversized", bytes: 8192 }),
+      maxLineBytes: 4096,
+    });
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) {
+      expect(outcome.message).toContain("exceeded 4096 bytes");
+      expect(outcome.message).not.toContain("must not be reported");
+    }
+  }, 15_000);
+
+  it("fails the session when the llm handler throws instead of sending an empty completion", async () => {
+    const events: string[] = [];
+    const outcome = await runChildBridge({
+      ...baseOptions({ scenario: "llm-once" }),
+      handlers: {
+        llmComplete: async () => {
+          throw new Error("model endpoint exploded");
+        },
+        toolExecute: async () => "unused",
+      },
+      onEvent: (message) => {
+        if (message.type === "event") events.push(message.content);
+      },
+    });
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) {
+      expect(outcome.message).toContain("llm-1");
+      expect(outcome.message).toContain("model endpoint exploded");
+    }
+    // The child never saw a (empty) llm_response, so it never finished its turn.
+    expect(events).toEqual([]);
+  }, 15_000);
+
+  it("lets a host handler failure beat a final answer that already arrived", async () => {
+    const outcome = await runChildBridge({
+      ...baseOptions({ scenario: "final-then-llm" }),
+      handlers: {
+        llmComplete: async () => {
+          throw new Error("late model failure");
+        },
+        toolExecute: async () => "unused",
+      },
+    });
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) {
+      expect(outcome.message).toContain("late model failure");
+      expect(outcome.message).not.toContain("bridge answer");
+    }
+  }, 15_000);
+
+  it("keeps the abort reason when the llm handler rejects after cancellation", async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error("cancelled by test")), 100);
+    try {
+      const outcome = await runChildBridge({
+        ...baseOptions({ scenario: "hang" }),
+        signal: controller.signal,
+        handlers: {
+          llmComplete: async () => {
+            await new Promise<void>((_resolve, reject) => {
+              controller.signal.addEventListener(
+                "abort",
+                () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })),
+                { once: true },
+              );
+            });
+            return "unreachable";
+          },
+          toolExecute: async () => "unused",
+        },
+      });
+      expect(outcome.ok).toBe(false);
+      if (!outcome.ok) {
+        expect(outcome.message).toBe("cancelled by test");
+      }
+    } finally {
+      clearTimeout(timer);
     }
   }, 15_000);
 

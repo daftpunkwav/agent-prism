@@ -7,7 +7,8 @@
  * - Spawn the bootstrap process and frame its stdout into protocol messages
  * - Answer the child's llm/tool requests through the injected host handlers
  * - Surface framework events through the onEvent callback
- * - Kill the child on abort and report the abort reason as the failure
+ * - Kill the child on abort, idle silence, oversized protocol lines, or host
+ *   handler failure, and report that failure instead of a success
  *
  * The engine is transport-only: no framework knowledge and no event semantics.
  * Callers provide the handshake, the llm/tool handlers, and the event callback;
@@ -39,13 +40,17 @@ export interface ChildBridgeOptions {
   /** Called for every `event` message, in arrival order. */
   onEvent?: (event: Extract<ChildToHost, { type: "event" }>) => void;
   /**
-   * Optional run-level watchdog: kill the child after this many milliseconds
-   * without any inbound protocol message (a hung bridge would otherwise hang
-   * the column until the caller aborts). Disabled by default: the transport
-   * cannot distinguish a hung bridge from one legitimately blocked in a long
-   * tool round-trip, so the budget is an operator decision.
+   * Run-level watchdog: kill the child after this many milliseconds without any
+   * inbound protocol message. Defaults to DEFAULT_BRIDGE_IDLE_TIMEOUT_MS, which
+   * exceeds the bootstraps' 600 s request timeout; pass 0 or null to disable.
    */
-  idleTimeoutMs?: number;
+  idleTimeoutMs?: number | null;
+  /**
+   * Maximum size of one inbound protocol line, in bytes. Larger lines fail the
+   * session and kill the child instead of being trimmed into unparseable JSON.
+   * Defaults to DEFAULT_BRIDGE_MAX_LINE_BYTES.
+   */
+  maxLineBytes?: number;
 }
 
 export type ChildBridgeOutcome =
@@ -53,14 +58,17 @@ export type ChildBridgeOutcome =
   | { ok: false; message: string };
 
 /**
- * Cap for the partial-line stdout buffer: framework noise without newlines
- * (progress-bar redraws emit \r only) would otherwise accumulate for the whole
- * run. Protocol lines are orders of magnitude smaller; a truncated over-long
- * line fails JSON.parse and drops like any other noise.
+ * Default ceiling for one inbound protocol line, in bytes. Legitimate lines
+ * carry full transcripts, tool results, and answers, so the budget sits far
+ * above the historical 1 MiB cap and is enforced per line as bytes arrive.
  */
-const MAX_LINE_BUFFER_CHARS = 1_000_000;
-/** Tail kept when the cap trims the buffer (see MAX_LINE_BUFFER_CHARS). */
-const LINE_BUFFER_TAIL_CHARS = 64_000;
+export const DEFAULT_BRIDGE_MAX_LINE_BYTES = 16 * 1024 * 1024;
+
+/**
+ * Default idle budget before an unresponsive child is killed. Fifteen minutes
+ * leaves headroom over the bootstraps' 600 s request timeout.
+ */
+export const DEFAULT_BRIDGE_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
 
 /**
  * Minimal environment allowlist for the interpreter child. The bridge protocol
@@ -132,7 +140,6 @@ export function runChildBridge(options: ChildBridgeOptions): Promise<ChildBridge
       shell: false,
     });
 
-    let buffer = "";
     let finalAnswer: string | null = null;
     let errorMessage: string | null = null;
     let settled = false;
@@ -159,13 +166,23 @@ export function runChildBridge(options: ChildBridgeOptions): Promise<ChildBridge
     const handleMessage = async (message: ChildToHost): Promise<void> => {
       switch (message.type) {
         case "llm_request": {
-          let content = "";
+          let content: string;
           try {
             content = await options.handlers.llmComplete(message);
-          } catch {
-            // Handler failure degrades to an empty completion; the framework
-            // turn surfaces the empty content and the run ends via error/final.
-            content = "";
+          } catch (error) {
+            if (options.signal?.aborted === true) {
+              // Cancellation is not a host failure: the abort listener already
+              // recorded the abort reason and killed the child. Returning without
+              // writing an empty completion keeps that reason intact.
+              return;
+            }
+            // An empty completion would let the framework report a successful turn
+            // that silently lost its model call. Fail loudly instead, carrying the
+            // request id so the origin is traceable in the server log.
+            const detail = error instanceof Error ? error.message : String(error);
+            console.error(`[child-bridge] llmComplete handler failed for request ${message.id}: ${detail}`);
+            failSession(`bootstrap llm request ${message.id} failed: ${detail}`);
+            return;
           }
           writeLine({ type: "llm_response", id: message.id, content });
           return;
@@ -196,40 +213,86 @@ export function runChildBridge(options: ChildBridgeOptions): Promise<ChildBridge
       }
     };
 
-    child.stdout?.setEncoding("utf8");
-    child.stdout?.on("data", (chunk: string) => {
-      buffer += chunk;
-      // Bound the memory a newline-less stream can pin (see MAX_LINE_BUFFER_CHARS).
-      if (buffer.length > MAX_LINE_BUFFER_CHARS) buffer = buffer.slice(-LINE_BUFFER_TAIL_CHARS);
-      let index = buffer.indexOf("\n");
-      while (index !== -1) {
-        const line = buffer.slice(0, index).trim();
-        buffer = buffer.slice(index + 1);
-        index = buffer.indexOf("\n");
-        if (line === "") continue;
-        let message: ChildToHost;
-        try {
-          message = JSON.parse(line) as ChildToHost;
-        } catch {
-          continue; // framework print noise on stdout is dropped, never parsed
+    /**
+     * Parses and dispatches one newline-terminated stdout line. Non-JSON print
+     * noise and valid-JSON non-protocol values are dropped; protocol messages
+     * re-arm the idle watchdog and reach the async handler.
+     */
+    const dispatchLine = (raw: Buffer): void => {
+      const line = raw.toString("utf8").trim();
+      if (line === "") return;
+      let message: ChildToHost;
+      try {
+        message = JSON.parse(line) as ChildToHost;
+      } catch {
+        return; // framework print noise on stdout is dropped, never parsed
+      }
+      // Valid-JSON non-protocol lines (a bare `null`, a scalar, an array) must
+      // be dropped too: touching `.type` on null would throw inside the async
+      // handler and surface as an unhandled rejection.
+      if (typeof message !== "object" || message === null || typeof message.type !== "string") {
+        return;
+      }
+      // A parsed protocol message is progress: re-arm the idle watchdog.
+      armIdleTimer();
+      // The handler is async (it awaits tool executes); an unawaited rejection
+      // here would surface as an unhandled rejection and take the process down.
+      // The llm/tool handlers catch their own failures, so this guard only sees
+      // event-consumer crashes and bridge bugs — loud, never silent.
+      void handleMessage(message).catch((error: unknown) => {
+        console.warn(
+          `[child-bridge] message handler failed for ${message.type}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      });
+    };
+
+    const maxLineBytes =
+      typeof options.maxLineBytes === "number" && Number.isFinite(options.maxLineBytes) && options.maxLineBytes > 0
+        ? Math.trunc(options.maxLineBytes)
+        : DEFAULT_BRIDGE_MAX_LINE_BYTES;
+    // Partial line bytes carried across chunks. Frames are split on the newline
+    // byte and only then decoded, so an incomplete line is never trimmed and a
+    // multi-byte character split across chunks survives the concatenation.
+    let pendingChunks: Buffer[] = [];
+    let pendingBytes = 0;
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (errorMessage !== null) return;
+      let offset = 0;
+      while (offset < chunk.length) {
+        const newline = chunk.indexOf(0x0a, offset);
+        if (newline === -1) {
+          const rest = chunk.subarray(offset);
+          pendingBytes += rest.length;
+          if (pendingBytes > maxLineBytes) {
+            failSession(
+              `bootstrap protocol line exceeded ${maxLineBytes} bytes (${pendingBytes} bytes buffered without a newline)`,
+            );
+            return;
+          }
+          // Copy out of the stream-owned chunk: it must not be retained by reference.
+          pendingChunks.push(Buffer.from(rest));
+          return;
         }
-        // Valid-JSON non-protocol lines (a bare `null`, a scalar, an array) must
-        // be dropped too: touching `.type` on null would throw inside the async
-        // handler and surface as an unhandled rejection.
-        if (typeof message !== "object" || message === null || typeof message.type !== "string") {
-          continue;
-        }
-        // A parsed protocol message is progress: re-arm the optional idle watchdog.
-        armIdleTimer();
-        // The handler is async (it awaits tool executes); an unawaited rejection
-        // here would surface as an unhandled rejection and take the process down.
-        // The llm/tool handlers catch their own failures, so this guard only sees
-        // event-consumer crashes and bridge bugs — loud, never silent.
-        void handleMessage(message).catch((error: unknown) => {
-          console.warn(
-            `[child-bridge] message handler failed for ${message.type}: ${error instanceof Error ? error.message : String(error)}`,
+        const segment = chunk.subarray(offset, newline);
+        const lineBytes = pendingBytes + segment.length;
+        if (lineBytes > maxLineBytes) {
+          failSession(
+            `bootstrap protocol line exceeded ${maxLineBytes} bytes (${lineBytes} bytes before the newline)`,
           );
-        });
+          return;
+        }
+        let line: Buffer;
+        if (pendingChunks.length === 0) {
+          line = Buffer.from(segment);
+        } else {
+          pendingChunks.push(Buffer.from(segment));
+          line = Buffer.concat(pendingChunks, lineBytes);
+        }
+        pendingChunks = [];
+        pendingBytes = 0;
+        offset = newline + 1;
+        dispatchLine(line);
+        if (errorMessage !== null) return;
       }
     });
 
@@ -243,12 +306,14 @@ export function runChildBridge(options: ChildBridgeOptions): Promise<ChildBridge
     // a completed session does not leave a pending handle behind.
     let forceKillTimer: ReturnType<typeof setTimeout> | null = null;
 
-    // Optional idle watchdog (see ChildBridgeOptions.idleTimeoutMs). Any inbound
-    // protocol message counts as progress; a full budget of silence kills the
-    // child through the same kill + SIGKILL fallback as the abort path.
+    // Idle watchdog (see ChildBridgeOptions.idleTimeoutMs). Any inbound protocol
+    // message counts as progress; a full budget of silence fails the session and
+    // kills the child through the same kill + SIGKILL fallback as the abort path.
+    const requestedIdleMs =
+      options.idleTimeoutMs === undefined ? DEFAULT_BRIDGE_IDLE_TIMEOUT_MS : options.idleTimeoutMs;
     const idleBudgetMs =
-      options.idleTimeoutMs !== undefined && Number.isFinite(options.idleTimeoutMs) && options.idleTimeoutMs > 0
-        ? Math.trunc(options.idleTimeoutMs)
+      typeof requestedIdleMs === "number" && Number.isFinite(requestedIdleMs) && requestedIdleMs > 0
+        ? Math.trunc(requestedIdleMs)
         : null;
     let idleTimer: ReturnType<typeof setTimeout> | null = null;
     const clearIdleTimer = (): void => {
@@ -263,14 +328,22 @@ export function runChildBridge(options: ChildBridgeOptions): Promise<ChildBridge
       forceKillTimer = setTimeout(() => child.kill("SIGKILL"), 3000);
       forceKillTimer.unref?.();
     };
+    /**
+     * Records a session failure and tears the child down. The first recorded
+     * error wins; 'close' settles with it even if a final line already arrived.
+     */
+    const failSession = (message: string): void => {
+      if (settled || errorMessage !== null) return;
+      errorMessage = message;
+      child.kill();
+      scheduleForceKill();
+    };
     const armIdleTimer = (): void => {
       if (idleBudgetMs === null) return;
       clearIdleTimer();
       idleTimer = setTimeout(() => {
         idleTimer = null;
-        errorMessage = `bootstrap idle timeout after ${idleBudgetMs}ms`;
-        child.kill();
-        scheduleForceKill();
+        failSession(`bootstrap idle timeout after ${idleBudgetMs}ms`);
       }, idleBudgetMs);
       idleTimer.unref?.();
     };
@@ -281,11 +354,10 @@ export function runChildBridge(options: ChildBridgeOptions): Promise<ChildBridge
         forceKillTimer = null;
       }
       clearIdleTimer();
-      // An abort wins over a concurrently-arrived final: the session was
-      // cancelled, so reporting success would surface a killed run as an answer
-      // (the abort listener has already written the reason into errorMessage).
-      // A pre-aborted signal never fired that listener, so fall through there.
-      if (options.signal?.aborted === true && errorMessage !== null) {
+      // A recorded failure (abort, idle timeout, oversized protocol line, spawn
+      // failure, host handler failure) wins over a concurrently-arrived final: a
+      // failed session must never be reported as a successful answer.
+      if (errorMessage !== null) {
         finish({ ok: false, message: errorMessage });
         return;
       }
