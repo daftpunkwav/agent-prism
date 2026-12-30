@@ -251,6 +251,92 @@ describe("model-call arc (start → stream → end)", () => {
   });
 });
 
+describe("concurrent model streams keyed by run_id", () => {
+  function runState() {
+    const stats = {
+      input_tokens: 0,
+      output_tokens: 0,
+      total_tokens: 0,
+      context_window: 128_000,
+      max_input_tokens: 120_000,
+      max_output_tokens: 4_096,
+      context_usage_pct: 0,
+      input_usage_pct: 0,
+    };
+    const run = createRunState(
+      "col",
+      { addUsage: () => {}, asDict: () => stats, seedPrompt: () => {} } as unknown as TokenTracker,
+      { now: () => 1_000 },
+    );
+    run.workspaceName = "ws";
+    return run;
+  }
+
+  it("keeps interleaved streams on separate steps and closes only the ending run", () => {
+    const run = runState();
+    const events = [
+      ...emitStreamEvent(run, { event: "on_chat_model_start", run_id: "run-a", data: {} }),
+      ...emitStreamEvent(run, { event: "on_chat_model_start", run_id: "run-b", data: {} }),
+      ...emitStreamEvent(run, { event: "on_chat_model_stream", run_id: "run-a", data: { chunk: { content: "A1" } } }),
+      ...emitStreamEvent(run, { event: "on_chat_model_stream", run_id: "run-b", data: { chunk: { content: "B1" } } }),
+      ...emitStreamEvent(run, { event: "on_chat_model_end", run_id: "run-a", data: { output: { content: "" } } }),
+      ...emitStreamEvent(run, { event: "on_chat_model_stream", run_id: "run-b", data: { chunk: { content: "B2" } } }),
+      ...emitStreamEvent(run, { event: "on_chat_model_end", run_id: "run-b", data: { output: { content: "" } } }),
+    ];
+    expect(events.filter((event) => event.type === "step_start").map((event) => event.step)).toEqual([1, 2]);
+    expect(
+      events.filter((event) => event.type === "thought_delta").map((event) => [event.step, event.content]),
+    ).toEqual([
+      [1, "A1"],
+      [2, "B1"],
+      [2, "B2"],
+    ]);
+    expect(events.filter((event) => event.type === "thought_end").map((event) => event.step)).toEqual([1, 2]);
+    expect(events[events.length - 1]?.step).toBe(2);
+    expect(run.turns).toBe(2);
+    expect(run.streamingStep).toBeNull();
+  });
+
+  it("does not let an interleaved tool event close another run's active stream", () => {
+    const run = runState();
+    const events = [
+      ...emitStreamEvent(run, { event: "on_chat_model_start", run_id: "run-a", data: {} }),
+      ...emitStreamEvent(run, { event: "on_chat_model_stream", run_id: "run-a", data: { chunk: { content: "first" } } }),
+      ...emitStreamEvent(run, { event: "on_tool_start", name: "task", data: { name: "task", input: {} } }),
+      ...emitStreamEvent(run, { event: "on_chat_model_stream", run_id: "run-a", data: { chunk: { content: "second" } } }),
+      ...emitStreamEvent(run, { event: "on_chat_model_end", run_id: "run-a", data: {} }),
+    ];
+    expect(events.filter((event) => event.type === "thought_end")).toHaveLength(1);
+    expect(events.find((event) => event.type === "thought_end")?.step).toBe(1);
+    expect(
+      events.filter((event) => event.type === "thought_delta").map((event) => [event.step, event.content]),
+    ).toEqual([
+      [1, "first"],
+      [1, "second"],
+    ]);
+  });
+
+  it("emits whole-output fallback blocks for each run without cross-attribution", () => {
+    const run = runState();
+    const events = [
+      ...emitStreamEvent(run, { event: "on_chat_model_start", run_id: "run-a", data: {} }),
+      ...emitStreamEvent(run, { event: "on_chat_model_start", run_id: "run-b", data: {} }),
+      ...emitStreamEvent(run, { event: "on_chat_model_end", run_id: "run-a", data: { output: { content: "alpha" } } }),
+      ...emitStreamEvent(run, { event: "on_chat_model_end", run_id: "run-b", data: { output: { content: "beta" } } }),
+    ];
+    expect(
+      events
+        .filter((event) => event.type === "thought_delta" || event.type === "thought_end")
+        .map((event) => [event.type, event.step, event.content]),
+    ).toEqual([
+      ["thought_delta", 1, "alpha"],
+      ["thought_end", 1, ""],
+      ["thought_delta", 2, "beta"],
+      ["thought_end", 2, ""],
+    ]);
+  });
+});
+
 describe("ask_user case tolerance (Arena stuck-run fix)", () => {
   it("resolves model-cased tool names to the canonical registry entry", () => {
     const names = new Set(["ask_user", "read"]);
