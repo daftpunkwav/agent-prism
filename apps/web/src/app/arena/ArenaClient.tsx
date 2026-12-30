@@ -28,6 +28,7 @@ import { useArenaAutoJudge } from "./useArenaAutoJudge";
 import { useHistoryCommit } from "./useHistoryCommit";
 import { useArenaAttachments } from "./useArenaAttachments";
 import { useProjectSave } from "./useProjectSave";
+import { useArenaWorkspaceFocus } from "./useArenaWorkspaceFocus";
 import { ArenaResultsGrid } from "./ArenaResultsGrid";
 import { ViewModeSwitcher } from "./ViewModeSwitcher";
 import { useViewMode } from "./useViewMode";
@@ -47,7 +48,6 @@ export function ArenaClient() {
   const [showPromptBanner, setShowPromptBanner] = useState(true);
   /** Full-stage workspace explorer (the old side drawers are gone). */
   const [explorerOpen, setExplorerOpen] = useState(false);
-  const [workspaceFocusLabel, setWorkspaceFocusLabel] = useState<string | null>(null);
   const [mainTab, setMainTab] = useState<MainTab>("results");
   /** Baseline settings live in a modal so the setup strip never changes size */
   const [baselineOpen, setBaselineOpen] = useState(false);
@@ -115,24 +115,8 @@ export function ArenaClient() {
   } = useArenaConfig(setError);
 
   const columnList = useMemo(() => Object.values(columns), [columns]);
-
-  const workspaceChoices = useMemo(
-    () =>
-      columnList.flatMap((col) =>
-        col.workspace ? [{ label: col.label, workspace: col.workspace }] : [],
-      ),
-    [columnList],
-  );
-
-  useEffect(() => {
-    if (workspaceFocusLabel && workspaceChoices.some((c) => c.label === workspaceFocusLabel)) return;
-    // Dispatch only on an actual change: workspaceChoices is a fresh array on every
-    // streamed event, and an unchanged setter call still counts toward React's
-    // nested passive-update limit (and costs a render).
-    const nextFocusLabel = workspaceChoices[0]?.label ?? null;
-    if (nextFocusLabel === workspaceFocusLabel) return;
-    setWorkspaceFocusLabel(nextFocusLabel);
-  }, [workspaceChoices, workspaceFocusLabel]);
+  const { workspaceChoices, workspaceFocusLabel, setWorkspaceFocusLabel } =
+    useArenaWorkspaceFocus(columnList);
 
   const resolvePipelineLabel = useCallback(
     (label: string) =>
