@@ -167,6 +167,14 @@ describe("safeFetchText", () => {
     expect(mockFetch).not.toHaveBeenCalled();
   });
 
+  it("validates a public IPv6 literal without DNS and pins the literal", async () => {
+    mockFetch.mockResolvedValue(new Response("v6 ok", { status: 200, headers: RESPONSE_HEADERS }) as never);
+    const { text } = await safeFetchText("https://[2606:4700::1111]/", { signal: new AbortController().signal });
+    expect(text).toBe("v6 ok");
+    expect(mockLookup).not.toHaveBeenCalled();
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
   it("denies a name host that resolves to loopback unless the operator opted in", async () => {
     resolvesTo("127.0.0.1");
     await expect(

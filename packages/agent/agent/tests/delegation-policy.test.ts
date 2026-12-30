@@ -254,7 +254,7 @@ function remoteChild(): McpChildProcess {
     write(message: string): void {
       const request = JSON.parse(message) as { id?: number; method?: string };
       if (request.method === "initialize" && request.id !== undefined) {
-        queue.push(JSON.stringify({ jsonrpc: "2.0", id: request.id, result: {} }));
+        queue.push(JSON.stringify({ jsonrpc: "2.0", id: request.id, result: { protocolVersion: "2025-11-25" } }));
       } else if (request.method === "tools/list" && request.id !== undefined) {
         queue.push(
           JSON.stringify({
