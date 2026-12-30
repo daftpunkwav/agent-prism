@@ -11,15 +11,23 @@
  * are real Response objects so the streaming reader path runs for real.
  */
 
-import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, afterEach, describe, expect, it, vi, type Mock } from "vitest";
 import { lookup } from "node:dns/promises";
+import { fetch as undiciFetch } from "undici";
 import { UrlValidationError } from "@agentprism/contracts";
 import { safeFetchText } from "@agentprism/tool-builtins";
 import { SAFE_FETCH_MAX_REDIRECTS } from "../src/definitions/safe-fetch.js";
 
 vi.mock("node:dns/promises", () => ({ lookup: vi.fn() }));
+// Keep the real Agent (the dispatcher under test) and stub only the network call.
+vi.mock("undici", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("undici")>();
+  return { ...actual, fetch: vi.fn() };
+});
 
 const mockLookup = vi.mocked(lookup);
+// Global Response mocks are runtime-compatible with undici's Response type.
+const mockFetch = vi.mocked(undiciFetch) as unknown as Mock;
 
 /** A lookup stub returning the given addresses for every hostname. */
 function resolvesTo(...addresses: string[]): void {
@@ -30,11 +38,11 @@ const RESPONSE_HEADERS = { "content-type": "text/plain" };
 
 describe("safeFetchText", () => {
   beforeEach(() => {
+    mockLookup.mockReset();
     resolvesTo("93.184.216.34"); // public IP: passes the resolved-address guard
-    vi.stubGlobal("fetch", vi.fn());
+    mockFetch.mockReset();
   });
   afterEach(() => {
-    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
@@ -42,26 +50,31 @@ describe("safeFetchText", () => {
     await expect(
       safeFetchText("ftp://example.com/file", { signal: new AbortController().signal }),
     ).rejects.toThrow(UrlValidationError);
-    expect(globalThis.fetch).not.toHaveBeenCalled();
+    expect(mockFetch).not.toHaveBeenCalled();
   });
 
   it("reads a successful body through the streaming reader", async () => {
-    vi.mocked(globalThis.fetch).mockResolvedValue(new Response("hello world", { status: 200, headers: RESPONSE_HEADERS }));
+    mockFetch.mockResolvedValue(new Response("hello world", { status: 200, headers: RESPONSE_HEADERS }) as never);
     const { response, text } = await safeFetchText("https://example.com/", { signal: new AbortController().signal });
     expect(response.status).toBe(200);
     expect(text).toBe("hello world");
+    // The request rides a dedicated dispatcher pinned to validated addresses.
+    expect(mockFetch).toHaveBeenCalledWith(
+      expect.any(URL),
+      expect.objectContaining({ dispatcher: expect.anything(), redirect: "manual" }),
+    );
   });
 
   it("falls back to response.text() when the body is not a stream", async () => {
     const bare = { ok: true, status: 200, body: null, text: async () => "fallback body" } as unknown as Response;
-    vi.mocked(globalThis.fetch).mockResolvedValue(bare);
+    mockFetch.mockResolvedValue(bare as never);
     const { text } = await safeFetchText("https://example.com/", { signal: new AbortController().signal });
     expect(text).toBe("fallback body");
   });
 
   it("caps the streamed body at maxChars and cancels the download", async () => {
-    vi.mocked(globalThis.fetch).mockResolvedValue(
-      new Response("a".repeat(1000), { status: 200, headers: RESPONSE_HEADERS }),
+    mockFetch.mockResolvedValue(
+      new Response("a".repeat(1000), { status: 200, headers: RESPONSE_HEADERS }) as never,
     );
     const { text } = await safeFetchText("https://example.com/", {
       signal: new AbortController().signal,
@@ -71,8 +84,8 @@ describe("safeFetchText", () => {
   });
 
   it("releases the download when the signal aborts mid-read", async () => {
-    vi.mocked(globalThis.fetch).mockResolvedValue(
-      new Response("partial", { status: 200, headers: RESPONSE_HEADERS }),
+    mockFetch.mockResolvedValue(
+      new Response("partial", { status: 200, headers: RESPONSE_HEADERS }) as never,
     );
     const controller = new AbortController();
     controller.abort();
@@ -85,12 +98,11 @@ describe("safeFetchText", () => {
     await expect(
       safeFetchText("https://example.com/", { signal: new AbortController().signal }),
     ).rejects.toThrow(/resolves to a forbidden address/);
-    expect(globalThis.fetch).not.toHaveBeenCalled();
+    expect(mockFetch).not.toHaveBeenCalled();
   });
 
   it("follows redirects and re-validates the DNS answer of every hop", async () => {
-    const fetchMock = vi.mocked(globalThis.fetch);
-    fetchMock
+    mockFetch
       .mockResolvedValueOnce(new Response(null, { status: 302, headers: { location: "https://example.com/next" } }))
       .mockResolvedValueOnce(new Response("after redirect", { status: 200, headers: RESPONSE_HEADERS }));
     const { response, text } = await safeFetchText("https://example.com/old", {
@@ -98,12 +110,13 @@ describe("safeFetchText", () => {
     });
     expect(text).toBe("after redirect");
     expect(response.status).toBe(200);
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(mockLookup).toHaveBeenCalledTimes(2);
   });
 
   it("rejects a redirect whose target is a forbidden IP literal", async () => {
-    vi.mocked(globalThis.fetch).mockResolvedValue(
-      new Response(null, { status: 302, headers: { location: "http://10.0.0.9/secret" } }),
+    mockFetch.mockResolvedValue(
+      new Response(null, { status: 302, headers: { location: "http://10.0.0.9/secret" } }) as never,
     );
     await expect(
       safeFetchText("https://example.com/old", { signal: new AbortController().signal }),
@@ -111,35 +124,70 @@ describe("safeFetchText", () => {
   });
 
   it("fails after exceeding the redirect ceiling", async () => {
-    vi.mocked(globalThis.fetch).mockResolvedValue(
-      new Response(null, { status: 302, headers: { location: "https://example.com/loop" } }),
+    mockFetch.mockResolvedValue(
+      new Response(null, { status: 302, headers: { location: "https://example.com/loop" } }) as never,
     );
     await expect(
       safeFetchText("https://example.com/start", { signal: new AbortController().signal }),
     ).rejects.toThrow(`url exceeded ${SAFE_FETCH_MAX_REDIRECTS} redirects`);
-    expect(globalThis.fetch).toHaveBeenCalledTimes(SAFE_FETCH_MAX_REDIRECTS + 1);
+    expect(mockFetch).toHaveBeenCalledTimes(SAFE_FETCH_MAX_REDIRECTS + 1);
   });
 
   it("returns a location-less 3xx as a terminal empty-body response", async () => {
-    vi.mocked(globalThis.fetch).mockResolvedValue(new Response(null, { status: 304 }));
+    mockFetch.mockResolvedValue(new Response(null, { status: 304 }) as never);
     const { response, text } = await safeFetchText("https://example.com/", { signal: new AbortController().signal });
     expect(response.status).toBe(304);
     expect(text).toBe("");
-    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
   });
 
   it("returns non-2xx/3xx responses untouched with an empty body", async () => {
-    vi.mocked(globalThis.fetch).mockResolvedValue(new Response("nope", { status: 500 }));
+    mockFetch.mockResolvedValue(new Response("nope", { status: 500 }) as never);
     const { response, text } = await safeFetchText("https://example.com/", { signal: new AbortController().signal });
     expect(response.status).toBe(500);
     expect(text).toBe("");
   });
 
-  it("lets DNS lookup failures surface at fetch time instead", async () => {
+  it("fails closed when DNS lookup fails instead of fetching", async () => {
     mockLookup.mockRejectedValue(new Error("getaddrinfo ENOTFOUND"));
-    vi.mocked(globalThis.fetch).mockRejectedValue(new Error("getaddrinfo ENOTFOUND example.com"));
+    mockFetch.mockRejectedValue(new Error("getaddrinfo ENOTFOUND example.com"));
     await expect(
       safeFetchText("https://missing.invalid/", { signal: new AbortController().signal }),
-    ).rejects.toThrow(/ENOTFOUND/);
+    ).rejects.toThrow(/could not be resolved: missing\.invalid/);
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it("denies loopback targets by default without touching DNS or the network", async () => {
+    for (const url of ["http://127.0.0.1:8080/", "http://localhost:8080/", "https://[::1]/"]) {
+      await expect(
+        safeFetchText(url, { signal: new AbortController().signal }),
+      ).rejects.toThrow(/loopback target is not allowed/);
+    }
+    expect(mockLookup).not.toHaveBeenCalled();
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it("denies a name host that resolves to loopback unless the operator opted in", async () => {
+    resolvesTo("127.0.0.1");
+    await expect(
+      safeFetchText("https://example.com/", { signal: new AbortController().signal }),
+    ).rejects.toThrow(/resolves to a loopback address/);
+    expect(mockFetch).not.toHaveBeenCalled();
+
+    mockFetch.mockResolvedValue(new Response("local body", { status: 200, headers: RESPONSE_HEADERS }) as never);
+    const { text } = await safeFetchText("https://example.com/", {
+      signal: new AbortController().signal,
+      policy: { allowLoopback: true },
+    });
+    expect(text).toBe("local body");
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects an empty DNS answer fail-closed", async () => {
+    mockLookup.mockResolvedValue([] as never);
+    await expect(
+      safeFetchText("https://example.com/", { signal: new AbortController().signal }),
+    ).rejects.toThrow(/resolved to no addresses/);
+    expect(mockFetch).not.toHaveBeenCalled();
   });
 });

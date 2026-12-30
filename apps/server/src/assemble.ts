@@ -401,6 +401,7 @@ export async function assemble(): Promise<RuntimeComponents> {
     runTimeoutMaxS: settings.toolRunTimeoutMaxS,
     webFetchTimeoutMs: settings.webFetchTimeoutMs,
     webSearchTimeoutMs: settings.webSearchTimeoutMs,
+    modelFetchAllowLoopback: settings.modelFetchAllowLoopback,
   });
   // The catalog registry is separate from column registries. Caps stay in
   // setToolTuning so a later createBuiltinToolRegistry() does not clear them.
@@ -427,10 +428,16 @@ export async function assemble(): Promise<RuntimeComponents> {
   // Shared delegation/fetch tuning object: the knob store mutates it in place so
   // settings saves reach the next run without a restart.
   // Structural AgentToolTuning (agent package dep deliberately avoided here).
-  const toolTuning: { subagentMaxSteps: number; ralphMaxRounds: number; mcpFetchTimeoutMs: number } = {
+  const toolTuning: {
+    subagentMaxSteps: number;
+    ralphMaxRounds: number;
+    mcpFetchTimeoutMs: number;
+    modelFetchAllowLoopback: boolean;
+  } = {
     subagentMaxSteps: settings.toolSubagentMaxSteps,
     ralphMaxRounds: settings.toolRalphMaxRounds,
     mcpFetchTimeoutMs: settings.mcpFetchTimeoutMs,
+    modelFetchAllowLoopback: settings.modelFetchAllowLoopback,
   };
   const runtimeKnobsStore = new RuntimeKnobsStore(
     new AtomicJsonFile(RUNTIME_KNOBS_PATH),

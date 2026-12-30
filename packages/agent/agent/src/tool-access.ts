@@ -77,6 +77,11 @@ export interface AgentToolTuning {
   ralphMaxRounds?: number;
   /** Per-fetch timeout in ms for the in-process MCP fetch server (default 15000). */
   mcpFetchTimeoutMs?: number;
+  /**
+   * Operator opt-in for model-controlled fetches (web_fetch, mcp__fetch_url) to
+   * reach loopback targets (default false: loopback stays denied).
+   */
+  modelFetchAllowLoopback?: boolean;
 }
 
 /** Wraps a ralph hook as the live ralph_loop ToolDefinition (same name/schema as the placeholder). */
@@ -283,9 +288,15 @@ function liveSubagentTool(spawn: SubagentSpawn, tuning: AgentToolTuning): ToolDe
  * read from tool-builtins, adapted to the seam's contract. HTTP failures throw
  * so the tool surfaces the status; policy rejections stay UrlValidationError.
  */
-async function safeFetchUrl(url: string, signal: AbortSignal | undefined, timeoutMs: number): Promise<string> {
+async function safeFetchUrl(
+  url: string,
+  signal: AbortSignal | undefined,
+  timeoutMs: number,
+  allowLoopback: boolean,
+): Promise<string> {
   const { response, text } = await safeFetchText(url, {
     signal: signal ?? AbortSignal.timeout(timeoutMs),
+    policy: { allowLoopback },
   });
   if (!response.ok) throw new Error(`HTTP ${response.status} ${response.statusText}`);
   return text;
@@ -383,12 +394,13 @@ export function buildToolAccess(input: ToolAccessInput): ToolAccess {
     });
     if (wanted.length > 0) {
       const fetchTimeoutMs = tuning.mcpFetchTimeoutMs ?? MCP_FETCH_TIMEOUT_MS;
+      const allowLoopback = tuning.modelFetchAllowLoopback === true;
       // timeoutMs is the fetch tool's declared budget as well as the host fetch
       // budget: the registry arms its deadline from the declaration, so the
       // operator's MCP_FETCH_TIMEOUT_MS must reach both (otherwise fetches are
       // silently clamped to the module default).
       for (const name of registerMcpTools(registry, mcpPolicy, {
-        fetchUrl: (url, signal) => safeFetchUrl(url, signal, fetchTimeoutMs),
+        fetchUrl: (url, signal) => safeFetchUrl(url, signal, fetchTimeoutMs, allowLoopback),
         timeoutMs: fetchTimeoutMs,
       })) {
         if (wanted.includes(name)) names.add(name);

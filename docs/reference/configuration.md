@@ -97,6 +97,7 @@ content wants a lower `CONTEXT_CHARS_PER_TOKEN`.
 | `WEB_SEARCH_TIMEOUT_MS` | `15000`, range 1 000 to 300 000 | web_search HTTP timeout |
 | `MCP_REQUEST_TIMEOUT_MS` | `30000`, range 1 000 to 600 000 | default per-request MCP timeout, overridden by the per-server `timeoutMs` in `MCP_SERVERS` |
 | `MCP_FETCH_TIMEOUT_MS` | `15000`, range 1 000 to 300 000 | mcp_fetch per-fetch timeout |
+| `MODEL_FETCH_ALLOW_LOOPBACK` | off, unless the value is exactly `1` | lets model-controlled fetches (`web_fetch`, `mcp__fetch_url`) reach loopback targets; the default denies loopback |
 | `TOOL_SUBAGENT_MAX_STEPS` | `10`, range 1 to 40 | upper clamp for model-supplied subagent step budgets |
 | `TOOL_RALPH_MAX_ROUNDS` | `8`, range 1 to 64 | upper clamp for model-supplied ralph loop rounds |
 | `AGENT_MAX_DELEGATION_DEPTH` | `1`, range 1 to 3 | subagent nesting ceiling, meaning parent to child only |

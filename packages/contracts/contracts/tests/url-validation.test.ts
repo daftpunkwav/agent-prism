@@ -79,11 +79,17 @@ describe("validateLlmBaseUrl ambiguous literal rejection (fail-closed SSRF)", ()
 });
 
 describe("validateFetchUrl (model-supplied fetch targets)", () => {
-  it("allows loopback, public IPs, public IPv6, and name hosts", () => {
-    expect(validateFetchUrl("http://127.0.0.1:8080/x").hostname).toBe("127.0.0.1");
+  it("allows public IPs, public IPv6, and name hosts", () => {
     expect(validateFetchUrl("https://8.8.8.8/").hostname).toBe("8.8.8.8");
     expect(validateFetchUrl("https://[2606:4700::1111]/").hostname).toBe("[2606:4700::1111]");
     expect(validateFetchUrl("https://api.example.com/x").hostname).toBe("api.example.com");
+  });
+
+  it("denies loopback by default and allows it only on operator opt-in", () => {
+    for (const url of ["http://127.0.0.1:8080/x", "http://localhost:8080/x", "https://[::1]/"]) {
+      expect(() => validateFetchUrl(url)).toThrow(/loopback target is not allowed/);
+      expect(validateFetchUrl(url, "url", { allowLoopback: true }).hostname).toBeDefined();
+    }
   });
 
   it("trims surrounding whitespace and returns the parsed URL", () => {
@@ -104,6 +110,10 @@ describe("validateFetchUrl (model-supplied fetch targets)", () => {
     "https://[fe80::1]/", // IPv6 link-local
     "https://[ff02::1]/", // IPv6 multicast
     "https://[::ffff:10.0.0.1]/", // IPv4-mapped: fail closed at the string level
+    "http://127.0.0.1/", // loopback is denied for model fetches
+    "http://127.255.255.254/", // loopback range, not just the canonical address
+    "https://[::1]/", // IPv6 loopback
+    "http://localhost/", // loopback name
   ])("rejects forbidden target %s", (url) => {
     expect(() => validateFetchUrl(url)).toThrow(UrlValidationError);
   });
@@ -163,11 +173,16 @@ describe("validateWebsiteUrl (optional profile field)", () => {
 });
 
 describe("assertResolvedIpAllowed (post-DNS rebinding guard)", () => {
-  it("allows public IPv4, public IPv6, and loopback", () => {
+  it("allows public IPv4 and public IPv6", () => {
     expect(() => assertResolvedIpAllowed("93.184.216.34")).not.toThrow();
     expect(() => assertResolvedIpAllowed("2606:4700::1111")).not.toThrow();
-    expect(() => assertResolvedIpAllowed("127.0.0.1")).not.toThrow();
-    expect(() => assertResolvedIpAllowed("::1")).not.toThrow();
+  });
+
+  it("denies resolved loopback by default and allows it only on operator opt-in", () => {
+    expect(() => assertResolvedIpAllowed("127.0.0.1")).toThrow(/resolves to a loopback address/);
+    expect(() => assertResolvedIpAllowed("::1")).toThrow(/resolves to a loopback address/);
+    expect(() => assertResolvedIpAllowed("127.0.0.1", "url", { allowLoopback: true })).not.toThrow();
+    expect(() => assertResolvedIpAllowed("::1", "url", { allowLoopback: true })).not.toThrow();
   });
 
   it.each([
@@ -220,7 +235,10 @@ describe("DNS absolute-form (trailing dot) hosts", () => {
     expect(validateLlmBaseUrl("http://localhost.:8000/v1")).toBe("http://localhost.:8000/v1");
     expect(validateLlmBaseUrl("http://127.0.0.1.:11434/v1")).toBe("http://127.0.0.1.:11434/v1");
     expect(validateLlmBaseUrl("http://localhost...:8000/v1")).toBe("http://localhost...:8000/v1");
-    expect(validateFetchUrl("http://localhost.../x").hostname).toBe("localhost...");
+    // Model fetches deny loopback by default; the operator opt-in keeps the
+    // normalized local endpoint usable there too.
+    expect(() => validateFetchUrl("http://localhost.../x")).toThrow(/loopback target is not allowed/);
+    expect(validateFetchUrl("http://localhost.../x", "url", { allowLoopback: true }).hostname).toBe("localhost...");
   });
 
   it("still accepts public names and addresses in the absolute form", () => {

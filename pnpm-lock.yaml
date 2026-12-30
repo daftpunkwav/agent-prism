@@ -1336,6 +1336,9 @@ importers:
       '@agentprism/tool-symbols':
         specifier: workspace:*
         version: link:../tool-symbols
+      undici:
+        specifier: ^8.14.1
+        version: 8.14.1
     devDependencies:
       '@types/node':
         specifier: ^24

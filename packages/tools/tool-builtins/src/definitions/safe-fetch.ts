@@ -4,6 +4,8 @@
  *
  * Responsibilities:
  * - Validate the URL (scheme + host) and re-validate every DNS-resolved address
+ * - Pin the validated addresses at connect time so a second DNS answer cannot
+ *   swap the target between the check and the socket
  * - Follow redirects manually, re-validating every hop against the same guards
  * - Read response bodies through a hard char cap (bounded memory)
  * - Resolve the body charset (BOM > header > meta sniff) before decoding
@@ -14,7 +16,10 @@
  */
 
 import { lookup } from "node:dns/promises";
-import { assertResolvedIpAllowed, UrlValidationError, validateFetchUrl } from "@agentprism/contracts";
+import type { LookupAddress } from "node:dns";
+import type { LookupFunction } from "node:net";
+import { Agent, fetch as undiciFetch } from "undici";
+import { assertResolvedIpAllowed, UrlValidationError, validateFetchUrl, type FetchAddressPolicy } from "@agentprism/contracts";
 
 /** Redirect hops allowed before the fetch fails; every hop is re-validated. */
 export const SAFE_FETCH_MAX_REDIRECTS = 5;
@@ -35,6 +40,11 @@ export interface SafeFetchOptions {
   headers?: Record<string, string>;
   /** Raw body cap in chars (default SAFE_FETCH_MAX_CHARS). */
   maxChars?: number;
+  /**
+   * Model-fetch address policy. Absent or empty keeps the fail-closed default:
+   * loopback targets are denied unless the operator opted in.
+   */
+  policy?: FetchAddressPolicy;
 }
 
 /**
@@ -131,15 +141,64 @@ export async function readBodyCapped(response: Response, maxChars: number, signa
   }
 }
 
-/** Re-validates every resolved address; DNS lookup failures surface at fetch time instead. */
-async function assertResolvableAllowed(url: URL): Promise<void> {
-  let addresses: Array<{ address: string }>;
-  try {
-    addresses = await lookup(url.hostname, { all: true });
-  } catch {
-    return;
+/** One validated connection target; family drives the pinned lookup's answer. */
+interface PinnedAddress {
+  address: string;
+  family: 4 | 6;
+}
+
+/** IP literals skip DNS: the URL parser already canonicalized them. */
+function literalAddress(url: URL): PinnedAddress | null {
+  const host = url.hostname.startsWith("[") && url.hostname.endsWith("]") ? url.hostname.slice(1, -1) : url.hostname;
+  if (host.includes(":")) return { address: host, family: 6 };
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) return { address: host, family: 4 };
+  return null;
+}
+
+/**
+ * Resolves and validates one hop's addresses. Resolution failures fail closed:
+ * letting the fetch layer resolve instead would bypass the address guard for a
+ * target whose DNS answer was never seen (fail-open on lookup errors).
+ */
+async function resolveAllowedAddresses(url: URL, policy: FetchAddressPolicy): Promise<PinnedAddress[]> {
+  const literal = literalAddress(url);
+  if (literal !== null) {
+    assertResolvedIpAllowed(literal.address, "url", policy);
+    return [literal];
   }
-  for (const { address } of addresses) assertResolvedIpAllowed(address, "url");
+  let resolved: LookupAddress[];
+  try {
+    resolved = await lookup(url.hostname, { all: true });
+  } catch (error) {
+    throw new UrlValidationError(
+      `url hostname could not be resolved: ${url.hostname} (${error instanceof Error ? error.message : String(error)})`,
+    );
+  }
+  const addresses: PinnedAddress[] = (Array.isArray(resolved) ? resolved : []).map(({ address, family }) => ({
+    address,
+    family: family === 6 ? 6 : 4,
+  }));
+  if (addresses.length === 0) throw new UrlValidationError(`url hostname resolved to no addresses: ${url.hostname}`);
+  for (const { address } of addresses) assertResolvedIpAllowed(address, "url", policy);
+  return addresses;
+}
+
+/**
+ * net/tls lookup that answers only the addresses validated for this hop. The
+ * connector's own DNS query is never issued, so a short-TTL record cannot flip
+ * from a public address (checked) to a private/loopback one (connected).
+ */
+function pinnedLookup(addresses: readonly PinnedAddress[]): LookupFunction {
+  return ((_hostname: string, options: unknown, callback?: unknown) => {
+    const done = typeof options === "function" ? options : callback;
+    if (typeof done !== "function") return;
+    const opts = typeof options === "object" && options !== null ? (options as { all?: boolean; family?: number | string }) : {};
+    const family = typeof opts.family === "number" ? opts.family : typeof opts.family === "string" ? Number(opts.family) : 0;
+    const matching = family === 0 ? addresses : addresses.filter((entry) => entry.family === family);
+    const usable = matching.length > 0 ? matching : addresses;
+    if (opts.all === true) (done as (error: null, result: PinnedAddress[]) => void)(null, [...usable]);
+    else (done as (error: null, address: string, family: number) => void)(null, usable[0]!.address, usable[0]!.family);
+  }) as unknown as LookupFunction;
 }
 
 /**
@@ -151,28 +210,39 @@ async function assertResolvableAllowed(url: URL): Promise<void> {
  */
 export async function safeFetchText(rawUrl: string, options: SafeFetchOptions): Promise<SafeFetchResult> {
   const maxChars = options.maxChars ?? SAFE_FETCH_MAX_CHARS;
-  let target = validateFetchUrl(rawUrl);
+  const policy = options.policy ?? {};
+  let target = validateFetchUrl(rawUrl, "url", policy);
   for (let hop = 0; ; hop += 1) {
-    await assertResolvableAllowed(target);
-    const response = await fetch(target, {
-      signal: options.signal,
-      redirect: "manual",
-      headers: options.headers,
-    });
-    if (response.status >= 300 && response.status < 400) {
-      const location = response.headers.get("location");
-      await response.body?.cancel().catch(() => {});
-      if (location !== null) {
-        if (hop >= SAFE_FETCH_MAX_REDIRECTS) {
-          throw new UrlValidationError(`url exceeded ${SAFE_FETCH_MAX_REDIRECTS} redirects`);
+    const pinned = await resolveAllowedAddresses(target, policy);
+    // One dispatcher per hop: the connector's resolver returns only the
+    // addresses validated above, and nothing is pooled across redirect hops.
+    const dispatcher = new Agent({ connect: { lookup: pinnedLookup(pinned) } });
+    try {
+      const response = (await undiciFetch(target, {
+        dispatcher,
+        signal: options.signal,
+        redirect: "manual",
+        headers: options.headers,
+      })) as unknown as Response;
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get("location");
+        await response.body?.cancel().catch(() => {});
+        if (location !== null) {
+          if (hop >= SAFE_FETCH_MAX_REDIRECTS) {
+            throw new UrlValidationError(`url exceeded ${SAFE_FETCH_MAX_REDIRECTS} redirects`);
+          }
+          target = validateFetchUrl(new URL(location, target).href, "url", policy);
+          continue;
         }
-        target = validateFetchUrl(new URL(location, target).href);
-        continue;
+        // 3xx without a location: hand it to the caller as a terminal response.
+        return { response, text: "" };
       }
-      // 3xx without a location: hand it to the caller as a terminal response.
-      return { response, text: "" };
+      const text = response.ok ? await readBodyCapped(response, maxChars, options.signal) : "";
+      return { response, text };
+    } finally {
+      // Destroy rather than close: an unread non-2xx body must not keep the
+      // dispatcher (and its socket) alive past the return.
+      await dispatcher.destroy().catch(() => {});
     }
-    const text = response.ok ? await readBodyCapped(response, maxChars, options.signal) : "";
-    return { response, text };
   }
 }

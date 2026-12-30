@@ -95,6 +95,7 @@ Settings 在启动时经 `packages/config/config/src/settings.ts` 中的 `loadSe
 | `WEB_SEARCH_TIMEOUT_MS` | `15000`，范围 1 000 至 300 000 | web_search HTTP 超时 |
 | `MCP_REQUEST_TIMEOUT_MS` | `30000`，范围 1 000 至 600 000 | 默认每请求 MCP 超时，被 `MCP_SERVERS` 中 per-server 的 `timeoutMs` 覆盖 |
 | `MCP_FETCH_TIMEOUT_MS` | `15000`，范围 1 000 至 300 000 | mcp_fetch 每次 fetch 超时 |
+| `MODEL_FETCH_ALLOW_LOOPBACK` | 关闭，除非值正好为 `1` | 允许模型控制的 fetch（`web_fetch`、`mcp__fetch_url`）访问 loopback 目标；默认拒绝 loopback |
 | `TOOL_SUBAGENT_MAX_STEPS` | `10`，范围 1 至 40 | 模型提供的 subagent step 预算上限 |
 | `TOOL_RALPH_MAX_ROUNDS` | `8`，范围 1 至 64 | 模型提供的 ralph loop 轮次上限 |
 | `AGENT_MAX_DELEGATION_DEPTH` | `1`，范围 1 至 3 | subagent 嵌套上限，即仅父到子 |
