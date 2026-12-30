@@ -14,22 +14,22 @@ fresh on install.
 
 | Package | Declared | Resolved | Used by | Boundary |
 |---|---|---|---|---|
-| `zod` | `^4.1.5` | 4.6.1 | application, builder-service, contracts, driver-claude-agent-sdk, driver-openai-agents, driver-run-support, session-persistence | Schema validation at package edges; no deeper penetration |
-| `hono` | `^4.6.0` | 4.13.7 | http-runtime, route-arena, route-builder, route-threads, server | Confined to the transport family and the composition root |
-| `@hono/node-server` | `^1.13.0` | 1.19.17 | server | Node adapter for the composition root only |
-| `next` | `^16.3.3` | 16.3.4 | web | Web app shell |
-| `react` / `react-dom` | `19.2.4` (exact) | 19.2.4 | web, ui | Exact pin for Next compatibility; `ui` also declares `^19` peers |
-| `geist` | `^1.7.2` | 1.7.2 | web | Font only |
-| `lucide-react` | `^1.23.0` | 1.44.0 | ui, web | Icons only |
+| `zod` | `^4.6.7` | 4.6.7 | application, builder-service, contracts, driver-claude-agent-sdk, driver-openai-agents, driver-run-support, session-persistence | Schema validation at package edges; no deeper penetration |
+| `hono` | `^5.0.1` | 5.0.4 | http-runtime, server | Confined to the transport family and the composition root |
+| `@hono/node-server` | `^2.1.13` | 2.1.13 | server | Node adapter for the composition root only |
+| `next` | `^16.5.3` | 16.5.3 | web | Web app shell |
+| `react` / `react-dom` | `19.3.1` (exact) | 19.3.1 | web, ui | Exact pin for Next compatibility; `ui` also declares `^19` peers |
+| `geist` | `^1.10.0` | 1.10.0 | web | Font only |
+| `lucide-react` | `^1.94.0` | 1.94.0 | ui, web | Icons only |
 | `react-markdown`, `remark-gfm` | `^10.1.0` / `^4.0.1` | 10.1.0 / 4.0.1 | web | Markdown rendering only |
-| `langchain` | `^1.0.0` | 1.5.11 | driver-langchain | See LangChain boundary below |
-| `@langchain/core` | `^1.0.0` | 1.2.10 | driver-deepagents, driver-langchain, driver-langgraph, provider-langchain, server | See LangChain boundary below |
-| `@langchain/anthropic` / `@langchain/openai` | `^1.0.0` | 1.5.10 / 1.5.12 | provider-langchain | Model adapters behind the provider port |
-| `@langchain/langgraph` | `^1.0.0` | 1.4.14 | driver-deepagents, driver-langgraph | Graph runtime behind the driver port |
-| `deepagents` | `^1.14.1` | 1.14.1 | driver-deepagents | Framework adapter leaf |
-| `@modelcontextprotocol/sdk` | `^1.29.0` | 1.30.1 | driver-claude-agent-sdk | Type-only today (see MCP boundary) |
-| `@anthropic-ai/claude-agent-sdk` | `^0.3.283` | 0.3.283 | driver-claude-agent-sdk | 0.x, no stability guarantee (see below) |
-| `@openai/agents` | `^0.18.0` | 0.18.0 | driver-openai-agents | 0.x, no stability guarantee |
+| `langchain` | `^1.6.13` | 1.6.13 | driver-langchain, driver-deepagents | See LangChain boundary below |
+| `@langchain/core` | `^1.5.6` | 1.5.6 | driver-deepagents, driver-langchain, driver-langgraph, provider-langchain, server | See LangChain boundary below |
+| `@langchain/anthropic` / `@langchain/openai` | `^1.6.10` / `^1.9.0` | 1.6.10 / 1.9.0 | provider-langchain | Model adapters behind the provider port |
+| `@langchain/langgraph` | `^1.8.1` | 1.8.1 | driver-deepagents, driver-langgraph | Graph runtime behind the driver port |
+| `deepagents` | `^1.17.3` | 1.17.3 | driver-deepagents | Framework adapter leaf |
+| `@modelcontextprotocol/sdk` | `^1.32.3` | 1.32.3 | driver-claude-agent-sdk | Type-only today (see MCP boundary) |
+| `@anthropic-ai/claude-agent-sdk` | `0.3.355` (exact) | 0.3.355 | driver-claude-agent-sdk | 0.x, no stability guarantee (see below) |
+| `@openai/agents` | `0.25.0` (exact) | 0.25.0 | driver-openai-agents | 0.x, no stability guarantee |
 
 ## Boundaries
 

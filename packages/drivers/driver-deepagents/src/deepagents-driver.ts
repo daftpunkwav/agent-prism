@@ -5,11 +5,14 @@
  *
  * Responsibilities:
  * - Run the real createDeepAgent middleware stack over the Arena model port
+ * - Mount an explicit planning middleware and declare the general-purpose
+ *   subagent with the shared context pipeline and guarded filesystem
  * - Drop registry tools whose names the framework reserves, and keep the
  *   framework's own filesystem tools read-only and confined to the workspace
  * - Reject model-supplied patterns too complex for the micromatch/braces
  *   matcher at the shared backend boundary (root agent and subagents alike)
- * - Keep the shared context pipeline and tool drift guard on every model call
+ * - Keep the shared context pipeline and tool drift guard on root and
+ *   general-purpose subagent model calls
  * - Translate the framework's LangGraph event stream into ArenaEvents
  * - Translate a cancelled run (a normally-ended graph stream) into AbortError
  *
@@ -22,6 +25,8 @@
  * the guarded tools.execute path.
  */
 
+import type { BaseChatModel } from "@langchain/core/language_models/chat_models";
+import { todoListMiddleware } from "langchain";
 import type { ArenaEvent, AgentDriver } from "@agentprism/contracts";
 import {
   PIPELINE_BANNER_PREFIX,
@@ -53,7 +58,15 @@ import {
   type BindableToolAccess,
 } from "@agentprism/driver-langchain";
 import type { ToolAccess } from "@agentprism/harness";
-import { createDeepAgent, createFilesystemMiddleware } from "deepagents";
+import {
+  EMPTY_HARNESS_PROFILE,
+  GENERAL_PURPOSE_SUBAGENT,
+  createDeepAgent,
+  createFilesystemMiddleware,
+  getHarnessProfile,
+  type HarnessProfile,
+  type SubAgent,
+} from "deepagents";
 import { GuardedFilesystemBackend } from "./guarded-filesystem-backend.js";
 
 /**
@@ -98,6 +111,63 @@ export const DEEPAGENTS_RESERVED_TOOL_NAMES: readonly string[] = [
  * column's toolset policy. `read_file` is mandatory for the middleware.
  */
 export const READ_ONLY_FILESYSTEM_TOOLS = ["read_file", "ls", "glob", "grep"] as const;
+
+/** Model provider names the framework's harness-profile lookup understands. */
+const MODEL_PROVIDER_BY_CLASS: Readonly<Record<string, string>> = {
+  ChatAnthropic: "anthropic",
+  ChatOpenAI: "openai",
+  ChatGoogleGenerativeAI: "google",
+};
+
+/** Structural view of the ChatModel identity the framework uses for profile lookup. */
+interface ChatModelIdentityLike {
+  getName?: (suffix?: string) => string;
+  model_name?: unknown;
+  modelName?: unknown;
+  _defaultConfig?: { modelProvider?: unknown; model?: unknown } | undefined;
+}
+
+/**
+ * Mirrors the framework's model-identity probe so the explicitly declared
+ * general-purpose subagent gets the same prompt/description profile the
+ * framework would apply to its auto-added subagent.
+ */
+function harnessProfileForModel(model: BaseChatModel): HarnessProfile {
+  const candidate = model as unknown as ChatModelIdentityLike;
+  const name = typeof candidate.getName === "function" ? candidate.getName() : "";
+  const configurable = name === "ConfigurableModel" ? candidate._defaultConfig : undefined;
+  const provider =
+    name === "ConfigurableModel"
+      ? (typeof configurable?.modelProvider === "string" ? configurable.modelProvider : undefined)
+      : MODEL_PROVIDER_BY_CLASS[name];
+  const configuredModel = configurable?.model;
+  const identifier =
+    typeof configuredModel === "string" && configuredModel !== ""
+      ? configuredModel
+      : [candidate.model_name, candidate.modelName].find(
+          (value): value is string => typeof value === "string" && value !== "",
+        );
+  if (provider !== undefined && identifier !== undefined && !identifier.includes(":")) {
+    const exact = getHarnessProfile(`${provider}:${identifier}`);
+    if (exact !== undefined) return exact;
+  }
+  if (identifier !== undefined && identifier.includes(":")) {
+    const byIdentifier = getHarnessProfile(identifier);
+    if (byIdentifier !== undefined) return byIdentifier;
+  }
+  if (provider !== undefined) {
+    const byProvider = getHarnessProfile(provider);
+    if (byProvider !== undefined) return byProvider;
+  }
+  return EMPTY_HARNESS_PROFILE;
+}
+
+/** Applies the profile's prompt overlay with the same base/suffix rules the framework uses. */
+function applyProfilePrompt(profile: HarnessProfile, basePrompt: string): string {
+  const prompt = profile.baseSystemPrompt !== undefined ? profile.baseSystemPrompt : basePrompt;
+  if (profile.systemPromptSuffix === undefined) return prompt;
+  return prompt === "" ? profile.systemPromptSuffix : `${prompt}\n\n${profile.systemPromptSuffix}`;
+}
 
 /** Registry tools that can bind without colliding with the framework's built-ins. */
 export function bindableDefinitions(tools: ToolAccess): ReturnType<ToolAccess["registry"]["listDefinitions"]> {
@@ -163,9 +233,69 @@ export class DeepAgentsDriver implements AgentDriver {
           );
         },
       });
+      // virtualMode is what confines the backend to rootDir: without it the
+      // framework's own read tools accept absolute paths (and resolve relative
+      // ones against the host process cwd), reading files outside the Arena
+      // workspace and bypassing the scoped tool filesystem entirely.
+      // GuardedFilesystemBackend is also the pattern guard's choke point: one
+      // instance is passed to createDeepAgent as well as to the explicit
+      // general-purpose subagent, so root and delegated glob/grep calls share
+      // the same root and pattern bounds.
+      const guardedBackend = new GuardedFilesystemBackend({
+        rootDir: context.workspace.cwd(),
+        virtualMode: true,
+      });
+      const rootContextPolicy = contextPolicyMiddleware(
+        config.context,
+        question,
+        retrieveSnippets,
+        context.contextAnalytics,
+        context.contextTuning,
+        config.harness,
+      );
+      const filesystemMiddleware = () =>
+        createFilesystemMiddleware({
+          backend: guardedBackend,
+          tools: [...READ_ONLY_FILESYSTEM_TOOLS],
+        });
+      // The framework auto-adds a general-purpose subagent but merges only its
+      // own custom middleware that matches default middleware names
+      // (appendNew: false). Declaring the subagent explicitly keeps the shared
+      // context pipeline/drift guard and guarded filesystem on delegated runs;
+      // its prompt/description reproduce the profile the auto-added one used.
+      const profile = harnessProfileForModel(model);
+      const generalPurposeConfig = profile.generalPurposeSubagent;
+      const generalPurposeSubagent: SubAgent | undefined =
+        generalPurposeConfig?.enabled === false
+          ? undefined
+          : {
+              name: GENERAL_PURPOSE_SUBAGENT.name,
+              description: generalPurposeConfig?.description ?? GENERAL_PURPOSE_SUBAGENT.description,
+              systemPrompt:
+                generalPurposeConfig?.systemPrompt ??
+                applyProfilePrompt(profile, GENERAL_PURPOSE_SUBAGENT.systemPrompt),
+              // bindRegistryTools returns the @langchain/core interface; the values are
+              // StructuredTool instances created by the shared factory, which the
+              // framework's declarative-subagent type requires concretely.
+              tools: lcTools as unknown as NonNullable<SubAgent["tools"]>,
+              model,
+              middleware: [
+                todoListMiddleware(),
+                contextPolicyMiddleware(
+                  config.context,
+                  question,
+                  retrieveSnippets,
+                  context.contextAnalytics,
+                  context.contextTuning,
+                  config.harness,
+                ),
+                filesystemMiddleware(),
+              ],
+            };
       const agent = createDeepAgent({
         model,
         tools: lcTools,
+        backend: guardedBackend,
         // A plain string: the framework normalizes it to { prefix }, so the
         // Arena prompt lands before the framework's own profile prompt and the
         // planning/filesystem/subagent operating instructions stay after it.
@@ -173,28 +303,13 @@ export class DeepAgentsDriver implements AgentDriver {
         // next major release), so the string form is the durable spelling.
         systemPrompt: system,
         middleware: [
-          contextPolicyMiddleware(
-            config.context,
-            question,
-            retrieveSnippets,
-            context.contextAnalytics,
-            context.contextTuning,
-            config.harness,
-          ),
-          createFilesystemMiddleware({
-            // virtualMode is what confines the backend to rootDir: without it the
-            // framework's own read tools accept absolute paths (and resolve relative
-            // ones against the host process cwd), reading files outside the Arena
-            // workspace and bypassing the scoped tool filesystem entirely.
-            // GuardedFilesystemBackend is also the pattern guard's choke point:
-            // deepagents hands this one backend instance to the root agent AND to
-            // every generated subagent's own filesystem middleware, while root
-            // custom middleware is not merged into subagents — so the guard has
-            // to live here to cover delegated glob/grep calls too.
-            backend: new GuardedFilesystemBackend({ rootDir: context.workspace.cwd(), virtualMode: true }),
-            tools: [...READ_ONLY_FILESYSTEM_TOOLS],
-          }),
+          // deepagents 1.17 adds its planning middleware only for Codex models;
+          // mount it explicitly so generic models keep the advertised planning tool.
+          todoListMiddleware(),
+          rootContextPolicy,
+          filesystemMiddleware(),
         ],
+        ...(generalPurposeSubagent !== undefined ? { subagents: [generalPurposeSubagent] } : {}),
       }).withConfig({
         recursionLimit: recursionLimitFor(config.max_steps),
         signal: context.signal,

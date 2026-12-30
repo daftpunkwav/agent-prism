@@ -12,22 +12,22 @@ Resolved 为审计时点的 lockfile 版本；caret 范围在安装时解析到�
 
 | 包 | 声明范围 | Resolved | 使用方 | 边界 |
 |---|---|---|---|---|
-| `zod` | `^4.1.5` | 4.6.1 | application、builder-service、contracts、driver-claude-agent-sdk、driver-openai-agents、driver-run-support、session-persistence | 包边缘的 schema 校验，不向深处渗透 |
-| `hono` | `^4.6.0` | 4.13.7 | http-runtime、route-arena、route-builder、route-threads、server | 限定在 transport 家族与 composition root |
-| `@hono/node-server` | `^1.13.0` | 1.19.17 | server | 仅 composition root 的 Node adapter |
-| `next` | `^16.3.3` | 16.3.4 | web | Web 应用外壳 |
-| `react` / `react-dom` | `19.2.4`（精确） | 19.2.4 | web、ui | 为 Next 兼容性精确锁定；`ui` 另声明 `^19` peer |
-| `geist` | `^1.7.2` | 1.7.2 | web | 仅字体 |
-| `lucide-react` | `^1.23.0` | 1.44.0 | ui、web | 仅图标 |
+| `zod` | `^4.6.7` | 4.6.7 | application、builder-service、contracts、driver-claude-agent-sdk、driver-openai-agents、driver-run-support、session-persistence | 包边缘的 schema 校验，不向深处渗透 |
+| `hono` | `^5.0.1` | 5.0.4 | http-runtime、server | 限定在 transport 家族与 composition root |
+| `@hono/node-server` | `^2.1.13` | 2.1.13 | server | 仅 composition root 的 Node adapter |
+| `next` | `^16.5.3` | 16.5.3 | web | Web 应用外壳 |
+| `react` / `react-dom` | `19.3.1`（精确） | 19.3.1 | web、ui | 为 Next 兼容性精确锁定；`ui` 另声明 `^19` peer |
+| `geist` | `^1.10.0` | 1.10.0 | web | 仅字体 |
+| `lucide-react` | `^1.94.0` | 1.94.0 | ui、web | 仅图标 |
 | `react-markdown`、`remark-gfm` | `^10.1.0` / `^4.0.1` | 10.1.0 / 4.0.1 | web | 仅 Markdown 渲染 |
-| `langchain` | `^1.0.0` | 1.5.11 | driver-langchain | 见下方 LangChain 边界 |
-| `@langchain/core` | `^1.0.0` | 1.2.10 | driver-deepagents、driver-langchain、driver-langgraph、provider-langchain、server | 见下方 LangChain 边界 |
-| `@langchain/anthropic` / `@langchain/openai` | `^1.0.0` | 1.5.10 / 1.5.12 | provider-langchain | provider port 之后的模型 adapter |
-| `@langchain/langgraph` | `^1.0.0` | 1.4.14 | driver-deepagents、driver-langgraph | driver port 之后的图运行时 |
-| `deepagents` | `^1.14.1` | 1.14.1 | driver-deepagents | 框架 adapter 叶子 |
-| `@modelcontextprotocol/sdk` | `^1.29.0` | 1.30.1 | driver-claude-agent-sdk | 目前仅类型使用（见 MCP 边界） |
-| `@anthropic-ai/claude-agent-sdk` | `^0.3.283` | 0.3.283 | driver-claude-agent-sdk | 0.x，无稳定性承诺（见下） |
-| `@openai/agents` | `^0.18.0` | 0.18.0 | driver-openai-agents | 0.x，无稳定性承诺 |
+| `langchain` | `^1.6.13` | 1.6.13 | driver-langchain、driver-deepagents | 见下方 LangChain 边界 |
+| `@langchain/core` | `^1.5.6` | 1.5.6 | driver-deepagents、driver-langchain、driver-langgraph、provider-langchain、server | 见下方 LangChain 边界 |
+| `@langchain/anthropic` / `@langchain/openai` | `^1.6.10` / `^1.9.0` | 1.6.10 / 1.9.0 | provider-langchain | provider port 之后的模型 adapter |
+| `@langchain/langgraph` | `^1.8.1` | 1.8.1 | driver-deepagents、driver-langgraph | driver port 之后的图运行时 |
+| `deepagents` | `^1.17.3` | 1.17.3 | driver-deepagents | 框架 adapter 叶子 |
+| `@modelcontextprotocol/sdk` | `^1.32.3` | 1.32.3 | driver-claude-agent-sdk | 目前仅类型使用（见 MCP 边界） |
+| `@anthropic-ai/claude-agent-sdk` | `0.3.355`（精确） | 0.3.355 | driver-claude-agent-sdk | 0.x，无稳定性承诺（见下） |
+| `@openai/agents` | `0.25.0`（精确） | 0.25.0 | driver-openai-agents | 0.x，无稳定性承诺 |
 
 ## 边界
 
