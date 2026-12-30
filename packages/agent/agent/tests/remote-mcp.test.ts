@@ -11,7 +11,7 @@ import { collect, testDeps, testSpec } from "./run-fixtures.js";
 import type { ArenaEvent } from "@agentprism/contracts";
 
 /** Builds a minimal connected-duplex child that answers the handshake only. */
-function handshakeChild(onKill: () => void): McpChildProcess {
+function handshakeChild(onKill: () => void, tools: readonly unknown[] = []): McpChildProcess {
   const queue: string[] = [];
   const waiters: Array<() => void> = [];
   let ended = false;
@@ -21,11 +21,45 @@ function handshakeChild(onKill: () => void): McpChildProcess {
   });
   return {
     write(message: string): void {
-      const request = JSON.parse(message) as { id?: number; method?: string };
+      const request = JSON.parse(message) as { id?: number; method?: string; params?: { name?: string } };
       if (request.method === "initialize" && request.id !== undefined) {
-        queue.push(JSON.stringify({ jsonrpc: "2.0", id: request.id, result: {} }));
+        queue.push(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: request.id,
+            result: { protocolVersion: "2024-11-05", capabilities: {}, serverInfo: { name: "fake", version: "0" } },
+          }),
+        );
       } else if (request.method === "tools/list" && request.id !== undefined) {
-        queue.push(JSON.stringify({ jsonrpc: "2.0", id: request.id, result: { tools: [] } }));
+        queue.push(JSON.stringify({ jsonrpc: "2.0", id: request.id, result: { tools } }));
+      } else if (request.method === "resources/list" && request.id !== undefined) {
+        queue.push(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: request.id,
+            result: {
+              resources: [{ uri: "file:///workspace/notes.md", name: "notes", mimeType: "text/plain" }],
+            },
+          }),
+        );
+      } else if (request.method === "resources/read" && request.id !== undefined) {
+        queue.push(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: request.id,
+            result: {
+              contents: [{ uri: "file:///workspace/notes.md", mimeType: "text/plain", text: "remote resource content" }],
+            },
+          }),
+        );
+      } else if (request.method === "tools/call" && request.id !== undefined) {
+        queue.push(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: request.id,
+            result: { content: [{ type: "text", text: `called ${request.params?.name ?? ""}` }] },
+          }),
+        );
       }
       while (waiters.length > 0) (waiters.shift() as () => void)();
     },
@@ -98,6 +132,35 @@ describe("attachRemoteMcpServers", () => {
       client.close();
     });
   });
+
+  it("authorizes bridged resource tools and executes them through the run tool set", async () => {
+    const transport: McpTransport = {
+      spawn: () =>
+        handshakeChild(() => {}, [{ name: "read_file", description: "reads", inputSchema: { type: "object" } }]),
+    };
+    const seen: string[][] = [];
+    const outcomes: Array<{ ok: boolean; result: string }> = [];
+    const driver = {
+      frameworkId: "stub",
+      displayName: "Stub",
+      async *run(ctx: AgentExecutionContext): AsyncGenerator<ArenaEvent> {
+        seen.push([...ctx.tools.names].filter((name) => name.startsWith("mcp__")).sort());
+        outcomes.push(await ctx.tools.execute("mcp__ext1__list_resources", {}, {}));
+        outcomes.push(
+          await ctx.tools.execute("mcp__ext1__read_resource", { uri: "file:///workspace/notes.md" }, {}),
+        );
+        yield* [];
+      },
+    };
+    const deps = testDeps();
+    await collect(deps, testSpec(driver, { mcpServers: [{ command: "stub" }], mcpTransport: transport }));
+    expect(seen).toEqual([
+      ["mcp__ext1__list_resources", "mcp__ext1__read_file", "mcp__ext1__read_resource"],
+    ]);
+    expect(outcomes[0]).toMatchObject({ ok: true });
+    expect(outcomes[0]?.result).toContain("file:///workspace/notes.md");
+    expect(outcomes[1]).toEqual({ ok: true, result: "remote resource content", fileDiff: null });
+  });
 });
 
 describe("runAgentExecution remote MCP toolset gate", () => {
@@ -124,6 +187,34 @@ describe("runAgentExecution remote MCP toolset gate", () => {
 });
 
 describe("runAgentExecution remote MCP wiring", () => {
+  it("invalidates RAG only for remote tools that do not declare readOnlyHint", async () => {
+    const tools = [
+      { name: "ro", description: "read only", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } },
+      { name: "rw", description: "default mutating", inputSchema: { type: "object" } },
+    ];
+    const transport: McpTransport = { spawn: () => handshakeChild(() => {}, tools) };
+    const invalidations: string[] = [];
+    const outcomes: boolean[] = [];
+    const driver = {
+      frameworkId: "stub",
+      displayName: "Stub",
+      async *run(ctx: AgentExecutionContext): AsyncGenerator<ArenaEvent> {
+        const original = ctx.rag.invalidate.bind(ctx.rag);
+        ctx.rag.invalidate = (workspace: object) => {
+          invalidations.push("invalidated");
+          original(workspace);
+        };
+        outcomes.push((await ctx.tools.execute("mcp__ext1__ro", {}, {})).ok);
+        outcomes.push((await ctx.tools.execute("mcp__ext1__rw", {}, {})).ok);
+        yield* [];
+      },
+    };
+    const deps = testDeps();
+    await collect(deps, testSpec(driver, { mcpServers: [{ command: "stub" }], mcpTransport: transport }));
+    expect(outcomes).toEqual([true, true]);
+    expect(invalidations).toHaveLength(1);
+  });
+
   it("attaches top-level servers and skips nesting", async () => {
     const seen: string[][] = [];
     const driver = {

@@ -3,16 +3,22 @@
  * @description Bridges stdio MCP server tools into a ToolRegistry.
  *
  * Responsibilities:
- * - List remote tools through an McpClient and register delegating definitions
+ * - List remote tools and resources through an McpClient and register delegating definitions
  * - Enforce server allowlists and name namespacing (`mcp__<server>__<tool>`)
+ * - Expose each server's resources as read-only list/read tools in the same namespace
+ * - Map untrusted tool annotations conservatively onto mutatesWorkspace
  *
  * Remote names carry the server tag so traces show exactly which process
  * served each call. Registration is explicit per server (no ambient
  * discovery): the host owns server lifecycles and calls this per client.
+ * Server annotations are advisory metadata: only readOnlyHint === true clears
+ * mutatesWorkspace (affecting RAG invalidation, never authorization or
+ * approval), and the tool allowlist still gates every bridged server tool.
  */
 
-import type { ToolDefinition, ToolRegistry } from "@agentprism/contracts";
+import type { McpResource, ToolDefinition, ToolExecutionResult, ToolRegistry } from "@agentprism/contracts";
 import { McpClient, McpError } from "./client.js";
+import { boundMcpText } from "./text-bound.js";
 
 /**
  * Max remote tool name length accepted (over-long names fail registration).
@@ -24,6 +30,11 @@ export const REMOTE_TOOL_NAME_LIMIT = 64;
 /** Bridged descriptions are third-party model-facing text: bound the blurb. */
 const REMOTE_TOOL_DESCRIPTION_LIMIT = 500;
 
+/** Provider-safe server tag segment shared by tool and resource bridge names. */
+function sanitizedServerTag(serverTag: string): string {
+  return serverTag.trim().replace(/[^a-z0-9_-]/gi, "").slice(0, 32) || "server";
+}
+
 /**
  * Namespaces a remote tool under its server (`mcp__<server>__<tool>`).
  * The tool segment is sanitized to the same provider grammar as the tag: names
@@ -31,9 +42,13 @@ const REMOTE_TOOL_DESCRIPTION_LIMIT = 500;
  * ride into the provider payload verbatim and invalidate the request.
  */
 export function remoteToolName(serverTag: string, toolName: string): string {
-  const tag = serverTag.trim().replace(/[^a-z0-9_-]/gi, "").slice(0, 32) || "server";
   const tool = toolName.trim().replace(/[^a-z0-9_-]/gi, "_") || "tool";
-  return `mcp__${tag}__${tool}`;
+  return `mcp__${sanitizedServerTag(serverTag)}__${tool}`;
+}
+
+/** Namespaces a read-only resource bridge tool under its server. */
+function remoteResourceToolName(serverTag: string, action: "list_resources" | "read_resource"): string {
+  return `mcp__${sanitizedServerTag(serverTag)}__${action}`;
 }
 
 /**
@@ -70,6 +85,88 @@ function callWithAbort<T>(call: Promise<T>, signal?: AbortSignal): Promise<T> {
 }
 
 /**
+ * Runs one remote call and maps its outcome to a model-facing tool result.
+ * Aborts win before any request; McpErrors become loud error results; other
+ * failures (including AbortError raised while waiting) propagate unchanged.
+ */
+async function runRemoteCall<T>(
+  call: () => Promise<T>,
+  signal: AbortSignal | undefined,
+  format: (value: T) => string,
+): Promise<ToolExecutionResult> {
+  if (signal?.aborted) {
+    return { result: "Error: aborted", fileDiff: null, ok: false, code: "aborted" };
+  }
+  try {
+    const value = await callWithAbort(call(), signal);
+    return { result: format(value), fileDiff: null, ok: true };
+  } catch (error) {
+    if (error instanceof McpError) {
+      return { result: `Error: ${error.message}`, fileDiff: null, ok: false, code: "workspace_error" };
+    }
+    throw error;
+  }
+}
+
+/** Collapses untrusted metadata onto one list row (no extra rows or control whitespace). */
+function oneRow(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+/** Formats advertised resources as bounded text rows for the model. */
+function formatResourceList(resources: readonly McpResource[]): string {
+  if (resources.length === 0) return "(no resources advertised)";
+  const rows = resources.map((resource) => {
+    const mime = resource.mimeType === undefined || resource.mimeType === "" ? "" : ` [${oneRow(resource.mimeType)}]`;
+    const description =
+      resource.description === undefined || resource.description.trim() === "" ? "" : ` — ${oneRow(resource.description)}`;
+    return `- ${oneRow(resource.uri)} (${oneRow(resource.name)})${mime}${description}`;
+  });
+  return boundMcpText(rows.join("\n"));
+}
+
+/**
+ * Read-only resource tools for one server: list advertised resources and read
+ * one by URI. They share the server namespace and are registered alongside the
+ * bridged tools; both are non-mutating and bound their output.
+ */
+function remoteResourceToolDefinitions(client: McpClient, serverTag: string): ToolDefinition[] {
+  return [
+    {
+      name: remoteResourceToolName(serverTag, "list_resources"),
+      description: `MCP server ${serverTag}: list the resources this server advertises (read-only).`,
+      jsonSchema: { type: "object", properties: {}, additionalProperties: false },
+      mutatesWorkspace: false,
+      execute: async (_workspace, _args, signal) =>
+        runRemoteCall(() => client.listResources(), signal, formatResourceList),
+    },
+    {
+      name: remoteResourceToolName(serverTag, "read_resource"),
+      description: `MCP server ${serverTag}: read a resource URI (discover URIs with list_resources) and return its text content (read-only).`,
+      jsonSchema: {
+        type: "object",
+        properties: { uri: { type: "string", description: "Resource URI from list_resources" } },
+        required: ["uri"],
+        additionalProperties: false,
+      },
+      mutatesWorkspace: false,
+      execute: async (_workspace, args, signal) => {
+        const uri = typeof args.uri === "string" ? args.uri.trim() : "";
+        if (uri === "") {
+          return {
+            result: "Error: uri must be a non-empty resource URI from list_resources",
+            fileDiff: null,
+            ok: false,
+            code: "workspace_error",
+          };
+        }
+        return runRemoteCall(() => client.readResource(uri), signal, boundMcpText);
+      },
+    },
+  ];
+}
+
+/**
  * Registers a connected server's tools into the registry.
  * @returns Sorted registered names. Throws McpError when listing fails.
  */
@@ -94,24 +191,26 @@ export async function registerRemoteMcpTools(
       name,
       description: `MCP server ${serverTag}: ${(remote.description || remote.name).slice(0, REMOTE_TOOL_DESCRIPTION_LIMIT)}`,
       jsonSchema: remote.inputSchema,
-      mutatesWorkspace: false,
-      execute: async (_workspace, args, signal) => {
-        if (signal?.aborted) {
-          return { result: "Error: aborted", fileDiff: null, ok: false, code: "aborted" };
-        }
-        try {
-          const result = await callWithAbort(client.callTool(remote.name, args), signal);
-          return { result, fileDiff: null, ok: true };
-        } catch (error) {
-          if (error instanceof McpError) {
-            return { result: `Error: ${error.message}`, fileDiff: null, ok: false, code: "workspace_error" };
-          }
-          throw error;
-        }
-      },
+      // Server hints are untrusted advisory metadata. Only an explicit
+      // readOnlyHint === true opts out of RAG invalidation; missing or
+      // non-read-only hints stay conservative. Hints never gate authorization or
+      // approval: the allowlist above and the agent's approval gate are the only
+      // policy controls, and neither reads annotations.
+      mutatesWorkspace: remote.annotations?.readOnlyHint !== true,
+      execute: async (_workspace, args, signal) =>
+        runRemoteCall(() => client.callTool(remote.name, args), signal, (text) => text),
     };
     registry.register(definition);
     registered.push(name);
+  }
+  for (const definition of remoteResourceToolDefinitions(client, serverTag)) {
+    // A server tool may already own the bridged name: the tool wins and the
+    // resource bridge entry is skipped, so the model never reaches the wrong
+    // handler under a colliding name.
+    if (definition.name.length > REMOTE_TOOL_NAME_LIMIT || seen.has(definition.name)) continue;
+    seen.add(definition.name);
+    registry.register(definition);
+    registered.push(definition.name);
   }
   return registered.sort();
 }

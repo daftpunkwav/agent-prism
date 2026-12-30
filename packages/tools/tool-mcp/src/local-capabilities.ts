@@ -15,6 +15,7 @@
 
 import { UrlValidationError } from "@agentprism/contracts";
 import type { ToolArgs, ToolDefinition, ToolExecutionResult, ToolWorkspace } from "@agentprism/contracts";
+import { boundMcpText } from "./text-bound.js";
 
 /** Minimal structural filesystem surface used by the fs server (satisfied by the runtime Workspace fs). */
 interface StructuralFs {
@@ -27,17 +28,6 @@ function asFs(workspace: ToolWorkspace): StructuralFs | null {
   if (fs === undefined || fs === null) return null;
   if (typeof fs.readFile !== "function" || typeof fs.listFiles !== "function") return null;
   return fs as StructuralFs;
-}
-
-const MAX_MCP_READ = 16 * 1024;
-
-function cap(text: string, max = MAX_MCP_READ): string {
-  if (text.length <= max) return text;
-  const tail = Math.min(2048, Math.floor(max / 5));
-  const marker = `\n…[mcp middle pruned: ${text.length} chars]…\n`;
-  const head = max - tail - marker.length;
-  if (head <= 0) return `${text.slice(0, max)}\n…(truncated)`;
-  return `${text.slice(0, head)}${marker}${text.slice(text.length - tail)}`;
 }
 
 /** MCP filesystem read: scoped read through the column workspace. */
@@ -59,7 +49,7 @@ export const mcpFsReadTool: ToolDefinition = {
     const fs = asFs(workspace);
     if (fs === null) return { result: "Error: workspace filesystem unavailable", fileDiff: null, ok: false, code: "workspace_error" };
     try {
-      return { result: cap(fs.readFile(path)), fileDiff: null, ok: true };
+      return { result: boundMcpText(fs.readFile(path)), fileDiff: null, ok: true };
     } catch {
       return { result: `Error: cannot read ${JSON.stringify(path)}`, fileDiff: null, ok: false, code: "workspace_error" };
     }
@@ -88,7 +78,7 @@ export const mcpFsListTool: ToolDefinition = {
       // The scoped filesystem treats "" as the root; "." canonicalizes to null and lists nothing.
       const entries = fs.listFiles(raw === "." ? "" : raw, { recursive: false });
       const lines = [...entries].sort().slice(0, 200);
-      return { result: lines.length > 0 ? cap(lines.join("\n"), 8000) : "(empty directory)", fileDiff: null, ok: true };
+      return { result: lines.length > 0 ? boundMcpText(lines.join("\n"), 8000) : "(empty directory)", fileDiff: null, ok: true };
     } catch {
       return { result: `Error: cannot list ${JSON.stringify(raw)}`, fileDiff: null, ok: false, code: "workspace_error" };
     }
@@ -146,7 +136,7 @@ export function createMcpFetchTool(deps: McpFetchDeps): ToolDefinition {
       const budget = Number.isFinite(maxChars) ? Math.min(16000, Math.max(256, maxChars)) : 8000;
       try {
         const text = await deps.fetchUrl(url, signal ?? AbortSignal.timeout(timeoutMs));
-        const out: ToolExecutionResult = { result: cap(text, budget), fileDiff: null, ok: true };
+        const out: ToolExecutionResult = { result: boundMcpText(text, budget), fileDiff: null, ok: true };
         return out;
       } catch (error) {
         if (error instanceof UrlValidationError) {

@@ -45,10 +45,16 @@ provider port。
 刻意保持两个独立的集成面：
 
 - `packages/tools/tool-mcp` 自建 **JSON-RPC 2.0 stdio 客户端**，零 runtime
-  依赖。`initialize` 握手协商 MCP 协议版本 `2024-11-05`（`src/client.ts`），
-  覆盖有界子集：stdio 分帧、initialize、tools/list、tools/call、
-  resources/list、resources/read、roots。Sampling 与 prompts 不在范围内。
-  远端失败一律变成响亮的 tool result 或抛出 `McpError`。
+  依赖。`initialize` 握手（`src/client.ts`）请求受支持的最新协议版本
+  `2025-11-25`（`MCP_LATEST_PROTOCOL_VERSION`），接受服务器回复的受支持集合
+  （`2025-11-25`、`2025-06-18`、`2025-03-26`、`2024-11-05`、`2024-10-07`）内
+  的版本，使旧 server 可降级；版本缺失、非字符串或不支持时握手 fail-closed。
+  覆盖有界子集：stdio 分帧、initialize、分页的 tools/list 与 resources/list
+  （跟随 cursor，带 100 页上限与重复 cursor 拒绝）、tools/call、resources/read、
+  roots。Sampling 与 prompts 不在范围内。解析 tool annotations，仅
+  `readOnlyHint === true` 清除 `mutatesWorkspace`；每个已挂接 server 的资源以
+  只读的 `list_resources`/`read_resource` 工具桥接并限制输出大小。远端失败一律
+  变成响亮的 tool result 或抛出 `McpError`。
 - `driver-claude-agent-sdk` 声明 `@modelcontextprotocol/sdk` 但**仅类型使用**
   （`src/mcp-tools.ts` 的 `CallToolResult`）；该处不引入 SDK 的运行时。
 

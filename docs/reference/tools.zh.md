@@ -76,9 +76,22 @@
   `fetch_url`，后者与 web_fetch、web_search 一样仅属 `full` toolset。
 - 远程 stdio server 来自 `MCP_SERVERS` env var（仅在 `data/mcp_servers.json` 不存在时
   为其播种），即 `{command, args?, env?, timeoutMs?, tools?, name?, enabled?}` 的 JSON
-  数组，其中每 server 的 `timeoutMs` 默认 30 000 ms。tool 命名空间为
+  数组，其中每 server 的 `timeoutMs` 默认 30 000 ms。`initialize` 请求协议版本
+  `2025-11-25`，并接受受支持集合（`2025-11-25`、`2025-06-18`、`2025-03-26`、
+  `2024-11-05`、`2024-10-07`）内的任意版本；服务器版本缺失、非字符串或不支持时，
+  握手 fail-closed。`tools/list` 与 `resources/list` 跟随 `nextCursor` 直到其缺失、null
+  或空串，并把 `cursor` 原样传回；非字符串 cursor、单次调用内重复的 cursor，或超过 100
+  页时 fail-closed；每一页沿用单请求超时。tool 命名空间为
   `mcp__<server>__<tool>`，并按 provider 的 tool name 文法净化；净化后总长超过 64 字符、
-  或与已注册名冲突者会被跳过，而不会被截断。
-  仅在顶层 run 上尽力挂载：arena、thread、matrix 列，以及把 `mcp_policy` 设为 `off` 以外
+  或与已注册名冲突者会被跳过，而不会被截断。解析布尔 tool annotations；仅
+  `readOnlyHint === true` 时把 `mutatesWorkspace` 置为 false，缺失 annotation 或其他
+  hint 一律保持 true，使 RAG invalidation 保持保守。annotations 绝不参与授权或审批，
+  现有 `tools` allowlist 仍过滤服务器工具。
+- 每个已挂接 server 还会获得只读的 `mcp__<server>__list_resources` 与
+  `mcp__<server>__read_resource` 工具（`mutatesWorkspace: false`）；资源桥接名与某个
+  桥接服务器工具冲突时跳过资源工具，使服务器工具保持可达。列表把不可信元数据折叠为每条
+  资源一行，`resources/read` 将二进制或未知内容报告为省略说明，资源输出受 16 KiB
+  （`MAX_MCP_TEXT_CHARS`）限制并做 head 与 tail 修剪。
+- 仅在顶层 run 上尽力挂载：arena、thread、matrix 列，以及把 `mcp_policy` 设为 `off` 以外
   的 Builder turn。`enabled: false` 的条目照常持久化但绝不挂载，宕机 server 告警并跳过，
   嵌套 turn 绝不继承进程，`read_only` 列绝不挂载远程工具。

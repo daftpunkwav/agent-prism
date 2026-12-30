@@ -4,15 +4,23 @@
  */
 import { describe, expect, it } from "vitest";
 import { MapToolRegistry } from "@agentprism/tool-registry";
-import { McpClient, McpError, mcpContentToText } from "../src/client.js";
+import {
+  MCP_LATEST_PROTOCOL_VERSION,
+  MCP_MAX_LIST_PAGES,
+  MCP_SUPPORTED_PROTOCOL_VERSIONS,
+  McpClient,
+  McpError,
+  mcpContentToText,
+} from "../src/client.js";
 import { registerRemoteMcpTools, remoteToolName } from "../src/remote-tools.js";
+import { MAX_MCP_TEXT_CHARS } from "../src/text-bound.js";
 import { MAX_FRAME_BUFFER_CHARS, frameMessage, FrameDecoder } from "../src/transport.js";
 import type { McpChildProcess, McpTransport } from "../src/transport.js";
 
 /** In-memory duplex: scripted replies per method, observable writes. */
 function fakeTransport(
   handlers: Record<string, (params: Record<string, unknown>) => unknown>,
-  options: { malformed?: boolean; neverReply?: boolean; silentMethods?: readonly string[] } = {},
+  options: { malformed?: boolean; neverReply?: boolean; silentMethods?: readonly string[]; onKill?: () => void } = {},
 ): McpTransport & { writes: string[] } {
   const writes: string[] = [];
   return {
@@ -66,6 +74,7 @@ function fakeTransport(
         },
         kill(): void {
           ended = true;
+          options.onKill?.();
           while (waiters.length > 0) (waiters.shift() as () => void)();
         },
         exited: async () => ({ code: 0, signal: null }),
@@ -99,6 +108,11 @@ function serverHandlers(): Record<string, (params: Record<string, unknown>) => u
   };
 }
 
+/** Valid initialize result for negotiation tests. */
+function initializeResult(protocolVersion: unknown = MCP_LATEST_PROTOCOL_VERSION): Record<string, unknown> {
+  return { protocolVersion, capabilities: {}, serverInfo: { name: "fake", version: "0" } };
+}
+
 describe("McpClient", () => {
   it("handshakes, lists, and calls tools", async () => {
     const transport = fakeTransport(serverHandlers());
@@ -117,7 +131,9 @@ describe("McpClient", () => {
   it("times out and surfaces unknown methods", async () => {
     const hanging = fakeTransport({}, { neverReply: true });
     await expect(McpClient.connect(hanging, { command: "fake", timeoutMs: 30 })).rejects.toThrow(/timed out|handshake/);
-    const transport = fakeTransport({ initialize: () => ({}) });
+    const transport = fakeTransport({
+      initialize: () => ({ protocolVersion: "2024-11-05", capabilities: {}, serverInfo: { name: "fake", version: "0" } }),
+    });
     const client = await McpClient.connect(transport, { command: "fake", timeoutMs: 1000 });
     try {
       await expect(client.callTool("nope", {})).rejects.toThrow(McpError);
@@ -254,6 +270,178 @@ describe("McpClient", () => {
   });
 });
 
+describe("McpClient protocol negotiation", () => {
+  it("requests the latest protocol version and accepts a supported downgrade", async () => {
+    const transport = fakeTransport({ initialize: () => initializeResult("2024-11-05") });
+    const client = await McpClient.connect(transport, { command: "fake", timeoutMs: 1000 });
+    try {
+      const init = transport.writes
+        .map((write) => JSON.parse(write) as { method?: string; params?: Record<string, unknown> })
+        .find((message) => message.method === "initialize");
+      expect(init?.params?.protocolVersion).toBe(MCP_LATEST_PROTOCOL_VERSION);
+      expect(client.protocolVersion).toBe("2024-11-05");
+      expect(transport.writes.some((write) => write.includes("notifications/initialized"))).toBe(true);
+    } finally {
+      client.close();
+    }
+  });
+
+  it("accepts every supported protocol version", async () => {
+    for (const version of MCP_SUPPORTED_PROTOCOL_VERSIONS) {
+      const transport = fakeTransport({ initialize: () => initializeResult(version) });
+      const client = await McpClient.connect(transport, { command: "fake", timeoutMs: 1000 });
+      try {
+        expect(client.protocolVersion).toBe(version);
+      } finally {
+        client.close();
+      }
+    }
+  });
+
+  it("fails closed on an unsupported protocol version and kills the server", async () => {
+    let killed = 0;
+    const transport = fakeTransport(
+      { initialize: () => initializeResult("2099-01-01") },
+      { onKill: () => { killed += 1; } },
+    );
+    await expect(McpClient.connect(transport, { command: "fake", timeoutMs: 1000 })).rejects.toThrow(
+      /unsupported protocol version "2099-01-01"/,
+    );
+    expect(killed).toBe(1);
+    expect(transport.writes.some((write) => write.includes("notifications/initialized"))).toBe(false);
+  });
+
+  it("fails closed when initialize omits or mistypes protocolVersion", async () => {
+    for (const result of [{ capabilities: {} }, { protocolVersion: 20241105 }, null]) {
+      const transport = fakeTransport({ initialize: () => result });
+      await expect(McpClient.connect(transport, { command: "fake", timeoutMs: 1000 })).rejects.toThrow(
+        /no protocolVersion/,
+      );
+    }
+  });
+});
+
+describe("McpClient pagination", () => {
+  const toolPage = (names: string[], nextCursor?: string): Record<string, unknown> => ({
+    tools: names.map((name) => ({ name, description: name, inputSchema: { type: "object" } })),
+    ...(nextCursor === undefined ? {} : { nextCursor }),
+  });
+
+  it("merges pages of tools/list and carries the server cursor", async () => {
+    const cursors: Array<string | undefined> = [];
+    const transport = fakeTransport({
+      initialize: () => initializeResult(),
+      "tools/list": (params) => {
+        const cursor = typeof params.cursor === "string" ? params.cursor : undefined;
+        cursors.push(cursor);
+        if (cursor === undefined) return toolPage(["page1"], "cursor-2");
+        if (cursor === "cursor-2") return toolPage(["page2"], "cursor-3");
+        if (cursor === "cursor-3") return toolPage(["page3"]);
+        throw new Error(`unexpected cursor ${String(cursor)}`);
+      },
+    });
+    const client = await McpClient.connect(transport, { command: "fake", timeoutMs: 1000 });
+    try {
+      const tools = await client.listTools();
+      expect(tools.map((tool) => tool.name)).toEqual(["page1", "page2", "page3"]);
+      expect(cursors).toEqual([undefined, "cursor-2", "cursor-3"]);
+      const requests = transport.writes
+        .map((write) => JSON.parse(write) as { method?: string; params?: Record<string, unknown> })
+        .filter((message) => message.method === "tools/list");
+      expect(requests.map((request) => request.params?.cursor)).toEqual([undefined, "cursor-2", "cursor-3"]);
+    } finally {
+      client.close();
+    }
+  });
+
+  it("fails closed when tools/list repeats a cursor", async () => {
+    let calls = 0;
+    const transport = fakeTransport({
+      initialize: () => initializeResult(),
+      "tools/list": () => {
+        calls += 1;
+        return toolPage([`page${calls}`], "same-cursor");
+      },
+    });
+    const client = await McpClient.connect(transport, { command: "fake", timeoutMs: 1000 });
+    try {
+      await expect(client.listTools()).rejects.toThrow(/repeated cursor "same-cursor"/);
+      expect(calls).toBe(2);
+    } finally {
+      client.close();
+    }
+  });
+
+  it("fails closed after the pagination page cap", async () => {
+    let calls = 0;
+    const transport = fakeTransport({
+      initialize: () => initializeResult(),
+      "tools/list": () => {
+        calls += 1;
+        return toolPage([], `cursor-${calls}`);
+      },
+    });
+    const client = await McpClient.connect(transport, { command: "fake", timeoutMs: 1000 });
+    try {
+      await expect(client.listTools()).rejects.toThrow(new RegExp(`${MCP_MAX_LIST_PAGES}-page limit`));
+      expect(calls).toBe(MCP_MAX_LIST_PAGES);
+    } finally {
+      client.close();
+    }
+  });
+
+  it("fails closed on a non-string nextCursor", async () => {
+    const transport = fakeTransport({
+      initialize: () => initializeResult(),
+      "tools/list": () => ({ tools: [], nextCursor: 42 }),
+    });
+    const client = await McpClient.connect(transport, { command: "fake", timeoutMs: 1000 });
+    try {
+      await expect(client.listTools()).rejects.toThrow(/non-string nextCursor/);
+    } finally {
+      client.close();
+    }
+  });
+
+  it("merges pages of resources/list, forwards the cursor, and rejects loops", async () => {
+    const cursors: Array<string | undefined> = [];
+    const transport = fakeTransport({
+      initialize: () => initializeResult(),
+      "resources/list": (params) => {
+        const cursor = typeof params.cursor === "string" ? params.cursor : undefined;
+        cursors.push(cursor);
+        if (cursor === undefined) return { resources: [{ uri: "file:///a.md", name: "a" }], nextCursor: "r2" };
+        if (cursor === "r2") return { resources: [{ uri: "file:///b.md", name: "b" }] };
+        throw new Error(`unexpected cursor ${String(cursor)}`);
+      },
+    });
+    const client = await McpClient.connect(transport, { command: "fake", timeoutMs: 1000 });
+    try {
+      const resources = await client.listResources();
+      expect(resources.map((resource) => resource.uri)).toEqual(["file:///a.md", "file:///b.md"]);
+      expect(cursors).toEqual([undefined, "r2"]);
+    } finally {
+      client.close();
+    }
+
+    let calls = 0;
+    const looping = fakeTransport({
+      initialize: () => initializeResult(),
+      "resources/list": () => {
+        calls += 1;
+        return { resources: [], nextCursor: "loop" };
+      },
+    });
+    const loopingClient = await McpClient.connect(looping, { command: "fake", timeoutMs: 1000 });
+    try {
+      await expect(loopingClient.listResources()).rejects.toThrow(/resources\/list repeated cursor "loop"/);
+      expect(calls).toBe(2);
+    } finally {
+      loopingClient.close();
+    }
+  });
+});
+
 describe("mcpContentToText", () => {
   it("joins text blocks and notes others", () => {
     expect(mcpContentToText([{ type: "text", text: "hi" }])).toBe("hi");
@@ -287,6 +475,82 @@ describe("McpClient resources", () => {
       client.close();
     }
   });
+
+  it("formats binary and unknown content blocks as omissions", async () => {
+    const handlers = serverHandlers();
+    handlers["resources/read"] = () => ({
+      contents: [
+        { uri: "file:///a.bin", mimeType: "application/octet-stream", blob: "AAAA" },
+        { uri: "file:///b.txt", mimeType: "text/plain", text: "plain text" },
+        { uri: "file:///c.weird", mimeType: "application/x-custom" },
+      ],
+    });
+    const transport = fakeTransport(handlers);
+    const client = await McpClient.connect(transport, { command: "fake", timeoutMs: 1000 });
+    try {
+      const out = await client.readResource("file:///bundle");
+      expect(out).toContain("binary resource content omitted (application/octet-stream)");
+      expect(out).toContain("plain text");
+      expect(out).toContain("resource content omitted (application/x-custom)");
+    } finally {
+      client.close();
+    }
+  });
+
+  it("fails closed when resources/read returns no contents array", async () => {
+    const handlers = serverHandlers();
+    handlers["resources/read"] = () => ({});
+    const transport = fakeTransport(handlers);
+    const client = await McpClient.connect(transport, { command: "fake", timeoutMs: 1000 });
+    try {
+      await expect(client.readResource("file:///broken")).rejects.toThrow(/no contents array/);
+    } finally {
+      client.close();
+    }
+  });
+});
+
+describe("McpClient tool annotations", () => {
+  it("parses boolean-only annotation hints and ignores non-boolean values", async () => {
+    const tools = [
+      {
+        name: "full",
+        description: "all hints",
+        inputSchema: { type: "object" },
+        annotations: {
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+          title: "ignored",
+        },
+      },
+      {
+        name: "partial",
+        inputSchema: { type: "object" },
+        annotations: { readOnlyHint: "yes", destructiveHint: true, idempotentHint: 1 },
+      },
+      { name: "none", inputSchema: { type: "object" } },
+      { name: "wrong-shape", inputSchema: { type: "object" }, annotations: "readOnly" },
+    ];
+    const transport = fakeTransport({ ...serverHandlers(), "tools/list": () => ({ tools }) });
+    const client = await McpClient.connect(transport, { command: "fake", timeoutMs: 1000 });
+    try {
+      const parsed = await client.listTools();
+      const annotationsOf = (name: string) => parsed.find((tool) => tool.name === name)?.annotations;
+      expect(annotationsOf("full")).toEqual({
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      });
+      expect(annotationsOf("partial")).toEqual({ destructiveHint: true });
+      expect(annotationsOf("none")).toBeUndefined();
+      expect(annotationsOf("wrong-shape")).toBeUndefined();
+    } finally {
+      client.close();
+    }
+  });
 });
 
 describe("registerRemoteMcpTools", () => {  it("bridges remote tools with namespaced names and allowlists", async () => {
@@ -295,10 +559,14 @@ describe("registerRemoteMcpTools", () => {  it("bridges remote tools with namesp
     try {
       const registry = new MapToolRegistry();
       const names = await registerRemoteMcpTools(registry, client, "fs!", ["read_file"]);
-      expect(names).toEqual([remoteToolName("fs!", "read_file")]);
-      expect(names[0]).toBe("mcp__fs__read_file");
+      // The allowlist gates server tools only; the fixed read-only resource
+      // bridge tools are registered for every attached server.
+      expect(names).toEqual(["mcp__fs__list_resources", "mcp__fs__read_file", "mcp__fs__read_resource"]);
+      expect(names).toContain(remoteToolName("fs!", "read_file"));
+      const readName = remoteToolName("fs!", "read_file");
+      expect(readName).toBe("mcp__fs__read_file");
       const ws = { name: "ws", root: "", cwd: () => "", fs: null };
-      const out = await registry.execute(ws, names[0] as string, { path: "a" }, {});
+      const out = await registry.execute(ws, readName, { path: "a" }, {});
       expect(out.ok).toBe(true);
       expect(out.result).toContain("a");
     } finally {
@@ -318,7 +586,8 @@ describe("registerRemoteMcpTools", () => {  it("bridges remote tools with namesp
       const ws = { name: "ws", root: "", cwd: () => "", fs: null };
       const controller = new AbortController();
       const started = Date.now();
-      const call = registry.execute(ws, names[0] as string, { path: "a" }, { signal: controller.signal });
+      const call = registry.execute(ws, remoteToolName("ext1", "read_file"), { path: "a" }, { signal: controller.signal });
+      expect(names).toContain(remoteToolName("ext1", "read_file"));
       setTimeout(() => controller.abort(), 10);
       await expect(call).rejects.toMatchObject({ name: "AbortError" });
       expect(Date.now() - started).toBeLessThan(1000);
@@ -341,10 +610,209 @@ describe("registerRemoteMcpTools", () => {  it("bridges remote tools with namesp
       // Both dotted and slashed names sanitize to one bridged name: the first wins
       // (registering the second would point the name at the wrong tool), and the
       // 80-char name is skipped because providers reject names over 64 chars.
-      expect(names).toEqual(["mcp__ext1__issues_create"]);
-      expect(names[0]?.length).toBeLessThanOrEqual(64);
+      expect(names).toEqual(["mcp__ext1__issues_create", "mcp__ext1__list_resources", "mcp__ext1__read_resource"]);
+      expect(names.every((name) => name.length <= 64)).toBe(true);
     } finally {
       client.close();
+    }
+  });
+});
+
+describe("registerRemoteMcpTools annotations", () => {
+  it("maps mutatesWorkspace conservatively from readOnlyHint", async () => {
+    const tools = [
+      { name: "read_only", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } },
+      {
+        name: "explicit_rw",
+        inputSchema: { type: "object" },
+        annotations: { readOnlyHint: false, destructiveHint: true },
+      },
+      { name: "hintless", inputSchema: { type: "object" } },
+      { name: "destructive_false", inputSchema: { type: "object" }, annotations: { destructiveHint: false } },
+      { name: "string_hint", inputSchema: { type: "object" }, annotations: { readOnlyHint: "true" } },
+    ];
+    const transport = fakeTransport({ ...serverHandlers(), "tools/list": () => ({ tools }) });
+    const client = await McpClient.connect(transport, { command: "fake", timeoutMs: 1000 });
+    try {
+      const registry = new MapToolRegistry();
+      await registerRemoteMcpTools(registry, client, "ext1");
+      const definitions = registry.listDefinitions();
+      const mutates = (name: string): boolean | undefined =>
+        definitions.find((definition) => definition.name === remoteToolName("ext1", name))?.mutatesWorkspace;
+      // Only an explicit readOnlyHint === true opts out of RAG invalidation.
+      expect(mutates("read_only")).toBe(false);
+      expect(mutates("explicit_rw")).toBe(true);
+      expect(mutates("hintless")).toBe(true);
+      expect(mutates("destructive_false")).toBe(true);
+      expect(mutates("string_hint")).toBe(true);
+    } finally {
+      client.close();
+    }
+  });
+});
+
+describe("registerRemoteMcpTools resources", () => {
+  function resourceHandlers(): Record<string, (params: Record<string, unknown>) => unknown> {
+    return {
+      ...serverHandlers(),
+      "resources/list": (params) => {
+        if (params.cursor === undefined) {
+          return {
+            resources: [
+              {
+                uri: "file:///workspace/notes.md",
+                name: "notes",
+                description: "line one\nline two",
+                mimeType: "text/markdown",
+              },
+              { uri: "file:///workspace/plan.md", name: "plan" },
+            ],
+            nextCursor: "page-2",
+          };
+        }
+        if (params.cursor === "page-2") {
+          return { resources: [{ uri: "file:///workspace/last.md", name: "last" }] };
+        }
+        throw new Error(`unexpected cursor ${String(params.cursor)}`);
+      },
+      "resources/read": (params) => ({
+        contents: [{ uri: params.uri, mimeType: "text/markdown", text: "hello context" }],
+      }),
+    };
+  }
+
+  it("registers read-only resource tools and serves paginated resources", async () => {
+    const transport = fakeTransport(resourceHandlers());
+    const client = await McpClient.connect(transport, { command: "fake", timeoutMs: 1000 });
+    try {
+      const registry = new MapToolRegistry();
+      const names = await registerRemoteMcpTools(registry, client, "ext1");
+      expect(names).toContain("mcp__ext1__list_resources");
+      expect(names).toContain("mcp__ext1__read_resource");
+      const definitions = registry.listDefinitions();
+      expect(definitions.find((definition) => definition.name === "mcp__ext1__list_resources")?.mutatesWorkspace).toBe(false);
+      expect(definitions.find((definition) => definition.name === "mcp__ext1__read_resource")?.mutatesWorkspace).toBe(false);
+
+      const ws = { name: "ws", root: "", cwd: () => "", fs: null };
+      const listed = await registry.execute(ws, "mcp__ext1__list_resources", {}, {});
+      expect(listed.ok).toBe(true);
+      expect(listed.result).toContain("file:///workspace/notes.md (notes) [text/markdown] — line one line two");
+      expect(listed.result).toContain("file:///workspace/plan.md (plan)");
+      expect(listed.result).toContain("file:///workspace/last.md (last)");
+
+      const read = await registry.execute(ws, "mcp__ext1__read_resource", { uri: "file:///workspace/notes.md" }, {});
+      expect(read.ok).toBe(true);
+      expect(read.result).toBe("hello context");
+
+      const missing = await registry.execute(ws, "mcp__ext1__read_resource", {}, {});
+      expect(missing.ok).toBe(false);
+      expect(missing.code).toBe("workspace_error");
+      expect(missing.result).toMatch(/uri/);
+    } finally {
+      client.close();
+    }
+  });
+
+  it("skips resource tools whose names collide with bridged server tools", async () => {
+    const tools = [
+      { name: "list_resources", inputSchema: { type: "object" } },
+      { name: "read_resource", inputSchema: { type: "object" } },
+      { name: "other", inputSchema: { type: "object" } },
+    ];
+    const transport = fakeTransport({ ...resourceHandlers(), "tools/list": () => ({ tools }) });
+    const client = await McpClient.connect(transport, { command: "fake", timeoutMs: 1000 });
+    try {
+      const registry = new MapToolRegistry();
+      const names = await registerRemoteMcpTools(registry, client, "ext1");
+      expect(names).toEqual(["mcp__ext1__list_resources", "mcp__ext1__other", "mcp__ext1__read_resource"]);
+      const definitions = registry.listDefinitions();
+      const listDefinition = definitions.find((definition) => definition.name === "mcp__ext1__list_resources");
+      const readDefinition = definitions.find((definition) => definition.name === "mcp__ext1__read_resource");
+      // The colliding names stay bound to the server's own tools (conservatively
+      // mutating because they declare no readOnlyHint), not the resource bridge.
+      expect(listDefinition?.mutatesWorkspace).toBe(true);
+      expect(readDefinition?.mutatesWorkspace).toBe(true);
+      const ws = { name: "ws", root: "", cwd: () => "", fs: null };
+      const out = await registry.execute(ws, "mcp__ext1__list_resources", {}, {});
+      expect(out.ok).toBe(true);
+      expect(out.result).toContain("contents of");
+    } finally {
+      client.close();
+    }
+  });
+
+  it("keeps resource bridge names within the provider length limit for long server tags", async () => {
+    const transport = fakeTransport(resourceHandlers());
+    const client = await McpClient.connect(transport, { command: "fake", timeoutMs: 1000 });
+    try {
+      const registry = new MapToolRegistry();
+      const names = await registerRemoteMcpTools(registry, client, "t".repeat(80));
+      const tag = "t".repeat(32);
+      expect(names).toContain(`mcp__${tag}__list_resources`);
+      expect(names).toContain(`mcp__${tag}__read_resource`);
+      expect(names.every((name) => name.length <= 64)).toBe(true);
+    } finally {
+      client.close();
+    }
+  });
+
+  it("bounds read_resource output to the MCP text cap", async () => {
+    const handlers = resourceHandlers();
+    handlers["resources/read"] = () => ({
+      contents: [{ uri: "file:///big.md", mimeType: "text/plain", text: "x".repeat(MAX_MCP_TEXT_CHARS + 5000) }],
+    });
+    const transport = fakeTransport(handlers);
+    const client = await McpClient.connect(transport, { command: "fake", timeoutMs: 1000 });
+    try {
+      const registry = new MapToolRegistry();
+      await registerRemoteMcpTools(registry, client, "ext1");
+      const ws = { name: "ws", root: "", cwd: () => "", fs: null };
+      const out = await registry.execute(ws, "mcp__ext1__read_resource", { uri: "file:///big.md" }, {});
+      expect(out.ok).toBe(true);
+      expect(out.result.length).toBeLessThanOrEqual(MAX_MCP_TEXT_CHARS);
+      expect(out.result).toContain("mcp middle pruned");
+    } finally {
+      client.close();
+    }
+  });
+
+  it("surfaces resource failures and caller aborts", async () => {
+    const handlers = resourceHandlers();
+    handlers["resources/read"] = () => {
+      throw new Error("resource denied");
+    };
+    const transport = fakeTransport(handlers);
+    const client = await McpClient.connect(transport, { command: "fake", timeoutMs: 1000 });
+    const ws = { name: "ws", root: "", cwd: () => "", fs: null };
+    try {
+      const registry = new MapToolRegistry();
+      await registerRemoteMcpTools(registry, client, "ext1");
+      const failed = await registry.execute(ws, "mcp__ext1__read_resource", { uri: "file:///secret.md" }, {});
+      expect(failed.ok).toBe(false);
+      expect(failed.code).toBe("workspace_error");
+      expect(failed.result).toMatch(/resource denied/);
+    } finally {
+      client.close();
+    }
+
+    const silent = fakeTransport(resourceHandlers(), { silentMethods: ["resources/read"] });
+    const silentClient = await McpClient.connect(silent, { command: "fake", timeoutMs: 1500 });
+    try {
+      const registry = new MapToolRegistry();
+      await registerRemoteMcpTools(registry, silentClient, "ext1");
+      const controller = new AbortController();
+      const started = Date.now();
+      const call = registry.execute(
+        ws,
+        "mcp__ext1__read_resource",
+        { uri: "file:///workspace/notes.md" },
+        { signal: controller.signal },
+      );
+      setTimeout(() => controller.abort(), 10);
+      await expect(call).rejects.toMatchObject({ name: "AbortError" });
+      expect(Date.now() - started).toBeLessThan(1000);
+    } finally {
+      silentClient.close();
     }
   });
 });

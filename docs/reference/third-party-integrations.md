@@ -49,10 +49,18 @@ provider ports.
 Two independent integration faces, on purpose:
 
 - `packages/tools/tool-mcp` ships a **self-built JSON-RPC 2.0 stdio client**
-  with zero runtime dependencies. It negotiates MCP protocol version
-  `2024-11-05` during `initialize` (`src/client.ts`) and covers a bounded
-  subset: stdio framing, initialize, tools/list, tools/call, resources/list,
-  resources/read, roots. Sampling and prompts are out of scope. Every remote
+  with zero runtime dependencies. During `initialize` (`src/client.ts`) it
+  requests the latest supported protocol version, `2025-11-25`
+  (`MCP_LATEST_PROTOCOL_VERSION`), accepts a server reply in its supported set
+  (`2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`, `2024-10-07`) so
+  older servers can downgrade, and fails the handshake closed on a missing,
+  non-string, or unsupported version. It covers a bounded subset: stdio
+  framing, initialize, paginated tools/list and resources/list (cursor
+  following with a 100-page cap and repeated-cursor rejection), tools/call,
+  resources/read, and roots. Sampling and prompts are out of scope. Tool
+  annotations are parsed and only `readOnlyHint === true` clears
+  `mutatesWorkspace`; each attached server's resources are bridged as read-only
+  `list_resources`/`read_resource` tools with bounded output. Every remote
   failure becomes a loud tool result or a thrown `McpError`.
 - `driver-claude-agent-sdk` declares `@modelcontextprotocol/sdk` and uses it
   **type-only** (`CallToolResult` in `src/mcp-tools.ts`); the SDK's runtime
