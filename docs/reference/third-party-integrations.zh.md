@@ -69,9 +69,18 @@ breaking，移动版本范围前先读 changelog。
 
 - `ARENA_CLAUDE_CODE_PATH` 已设置但文件不存在：**fail-loud**
   （`ConfigurationError`）。
-- 否则：全局 npm prefix，再 PATH 探测。
+- 否则：全局 npm prefix（`<prefix>/node_modules/@anthropic-ai/claude-code`）→
+  pnpm 全局 store（`PNPM_HOME`/平台默认目录下的
+  `<home>/global/<major>/node_modules` 包树）→ PATH 上的启动器。Windows 只接受
+  真实可执行文件（`bin/claude.exe`）；无扩展名 shim 与 `.cmd`/`.ps1` wrapper 因 SDK
+  直接 spawn 路径而被跳过。
 - 都找不到：返回 `undefined`，SDK 随后以自己的 missing-CLI 错误失败——同样
   响亮，只是错误文案来自 SDK。
+
+CLI 子进程只接收最小进程运行变量白名单（PATH、系统/临时/用户目录、locale），再注入
+列上的 `ANTHROPIC_BASE_URL`、`ANTHROPIC_API_KEY`、`ANTHROPIC_MODEL`；无关宿主凭据、
+`CLAUDE_CODE_*` 覆盖项与 `NODE_OPTIONS` 不会被继承
+（`driver-claude-agent-sdk/src/endpoint.ts`）。
 
 `claude_agent_sdk` composition 必须解析到 `anthropic_messages` 端点——显式选择的
 端点，否则 provider 默认端点。`builder-turns/src/composition.ts` 的

@@ -62,31 +62,53 @@ export function resolveClaudeTransport(llmVendor: unknown, fallbackModel: string
   return { baseUrl, apiKey, model };
 }
 
-/** Env overrides that would redirect the CLI away from the column's endpoint. */
-const CONFLICTING_ENV_KEYS = [
-  "ANTHROPIC_AUTH_TOKEN",
-  "CLAUDE_CODE_OAUTH_TOKEN",
-  "CLAUDE_CODE_USE_BEDROCK",
-  "CLAUDE_CODE_USE_VERTEX",
-  "CLAUDE_CODE_USE_FOUNDRY",
-  "ANTHROPIC_BEDROCK_BASE_URL",
-  "ANTHROPIC_VERTEX_BASE_URL",
+/**
+ * Minimal environment allowlist for the Claude Code child. The SDK replaces the
+ * child environment outright when options.env is set, so process.env is not
+ * inherited automatically; this list carries only process mechanics (PATH,
+ * locale, temp, user profile) and the driver injects the column's three
+ * ANTHROPIC_* values below. Provider credentials, CLAUDE_CODE_* overrides,
+ * NODE_OPTIONS and unrelated host secrets stay out of the third-party CLI.
+ */
+const CLAUDE_SUBPROCESS_ENV_ALLOWLIST = [
+  "PATH",
+  "Path",
+  "SYSTEMDRIVE",
+  "SystemDrive",
+  "SYSTEMROOT",
+  "SystemRoot",
+  "WINDIR",
+  "ComSpec",
+  "COMSPEC",
+  "PATHEXT",
+  "PathExt",
+  "TEMP",
+  "TMP",
+  "TMPDIR",
+  "HOME",
+  "USERPROFILE",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
 ] as const;
 
 /**
- * Builds the subprocess environment. The SDK replaces the child environment
- * outright, so process.env is spread explicitly; conflicting credential and
- * provider overrides are dropped so the column always runs on its own endpoint.
+ * Builds the subprocess environment: baseline allowlist plus the column's base
+ * URL, API key and model. Everything else (including ANTHROPIC_AUTH_TOKEN,
+ * CLAUDE_CODE_OAUTH_TOKEN, Bedrock/Vertex switches, cloud credentials and
+ * NODE_OPTIONS) is intentionally not inherited.
  */
 export function claudeSubprocessEnv(
   transport: ClaudeTransport,
   parent: NodeJS.ProcessEnv = process.env,
 ): Record<string, string> {
   const env: Record<string, string> = {};
-  for (const [key, value] of Object.entries(parent)) {
+  for (const key of CLAUDE_SUBPROCESS_ENV_ALLOWLIST) {
+    const value = parent[key];
     if (typeof value === "string") env[key] = value;
   }
-  for (const key of CONFLICTING_ENV_KEYS) delete env[key];
   env["ANTHROPIC_BASE_URL"] = transport.baseUrl;
   env["ANTHROPIC_API_KEY"] = transport.apiKey;
   env["ANTHROPIC_MODEL"] = transport.model;

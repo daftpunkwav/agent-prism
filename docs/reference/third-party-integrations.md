@@ -77,9 +77,19 @@ resolved at runtime by `driver-claude-agent-sdk/src/cli-path.ts`:
 
 - `ARENA_CLAUDE_CODE_PATH` set but missing: **fails loud**
   (`ConfigurationError`).
-- Otherwise: global npm prefix, then PATH discovery.
+- Otherwise: npm global prefix (`<prefix>/node_modules/@anthropic-ai/claude-code`),
+  pnpm global store (`PNPM_HOME`/platform default package tree under
+  `<home>/global/<major>/node_modules`), then PATH launchers. On Windows only a
+  real executable (`bin/claude.exe`) is accepted; extensionless shims and
+  `.cmd`/`.ps1` wrappers are skipped because the SDK spawns the path directly.
 - Nothing found: returns `undefined`, the SDK then fails with its own
   missing-CLI error — also loud, just worded by the SDK.
+
+The CLI subprocess receives only a minimal process-mechanics allowlist (PATH,
+system/temp/profile dirs, locale) plus the column's `ANTHROPIC_BASE_URL`,
+`ANTHROPIC_API_KEY` and `ANTHROPIC_MODEL`; unrelated host credentials,
+`CLAUDE_CODE_*` overrides and `NODE_OPTIONS` are not inherited
+(`driver-claude-agent-sdk/src/endpoint.ts`).
 
 A `claude_agent_sdk` composition must resolve to an `anthropic_messages` endpoint —
 the explicit endpoint pick, else the provider default. `validateComposition` in

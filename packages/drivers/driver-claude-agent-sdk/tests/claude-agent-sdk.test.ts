@@ -5,7 +5,7 @@
  *
  * Responsibilities:
  * - Cover Anthropic transport resolution and the subprocess environment
- * - Cover CLI discovery (override, global install, PATH, missing override)
+ * - Cover CLI discovery (override, npm/pnpm installs, PATH, Windows executables)
  * - Cover MCP tool routing through the shared guarded path
  * - Pin the error arc for a column without an Anthropic endpoint
  */
@@ -107,24 +107,41 @@ describe("resolveClaudeTransport", () => {
 });
 
 describe("claudeSubprocessEnv", () => {
-  it("points the CLI at the column endpoint and drops conflicting overrides", () => {
+  it("points the CLI at the column endpoint and keeps only the minimal allowlist", () => {
     const env = claudeSubprocessEnv(
       { baseUrl: "https://ark.example/api/coding", apiKey: "secret", model: "glm" },
       {
         PATH: "/usr/bin",
+        SystemRoot: "C:\\Windows",
+        LANG: "en_US.UTF-8",
+        NODE_OPTIONS: "--require malicious-hook",
+        OPENAI_API_KEY: "other-provider-secret",
+        AWS_SECRET_ACCESS_KEY: "aws-secret",
+        GITHUB_TOKEN: "gh-secret",
         ANTHROPIC_AUTH_TOKEN: "stale",
+        ANTHROPIC_CUSTOM_HEADERS: "x-custom: stale",
         CLAUDE_CODE_OAUTH_TOKEN: "stale",
         CLAUDE_CODE_USE_BEDROCK: "1",
+        CLAUDE_CODE_USE_MANTLE: "1",
       },
     );
     expect(env["ANTHROPIC_BASE_URL"]).toBe("https://ark.example/api/coding");
     expect(env["ANTHROPIC_API_KEY"]).toBe("secret");
     expect(env["ANTHROPIC_MODEL"]).toBe("glm");
     expect(env["ANTHROPIC_AUTH_TOKEN"]).toBeUndefined();
+    expect(env["ANTHROPIC_CUSTOM_HEADERS"]).toBeUndefined();
     expect(env["CLAUDE_CODE_OAUTH_TOKEN"]).toBeUndefined();
     expect(env["CLAUDE_CODE_USE_BEDROCK"]).toBeUndefined();
-    // The SDK replaces the child environment outright, so PATH must be spread in.
+    expect(env["CLAUDE_CODE_USE_MANTLE"]).toBeUndefined();
+    expect(env["NODE_OPTIONS"]).toBeUndefined();
+    expect(env["OPENAI_API_KEY"]).toBeUndefined();
+    expect(env["AWS_SECRET_ACCESS_KEY"]).toBeUndefined();
+    expect(env["GITHUB_TOKEN"]).toBeUndefined();
+    // The SDK replaces the child environment outright, so the process-mechanics
+    // allowlist (PATH, system dirs, locale) must be spread in explicitly.
     expect(env["PATH"]).toBe("/usr/bin");
+    expect(env["SystemRoot"]).toBe("C:\\Windows");
+    expect(env["LANG"]).toBe("en_US.UTF-8");
   });
 });
 
@@ -155,9 +172,54 @@ describe("resolveClaudeCodePath", () => {
   it("falls back to a claude launcher directly on PATH", () => {
     const dir = join("/usr", "local", "bin");
     const wanted = join(dir, "claude");
-    expect(resolveClaudeCodePath({ PATH: [join("/usr", "bin"), dir].join(delimiter) }, (c) => c === wanted)).toBe(
-      wanted,
+    expect(
+      resolveClaudeCodePath(
+        { PATH: [join("/usr", "bin"), dir].join(delimiter) },
+        (c) => c === wanted,
+        { platform: "linux" },
+      ),
+    ).toBe(wanted);
+  });
+
+  it("rejects Windows extensionless and .cmd shims and accepts claude.exe", () => {
+    const dir = join("/tools", "bin");
+    const shim = join(dir, "claude");
+    const cmdShim = join(dir, "claude.cmd");
+    const exe = join(dir, "claude.exe");
+    expect(
+      resolveClaudeCodePath({ PATH: dir }, (candidate) => candidate === shim || candidate === cmdShim, {
+        platform: "win32",
+      }),
+    ).toBeUndefined();
+    expect(resolveClaudeCodePath({ PATH: dir }, (candidate) => candidate === exe, { platform: "win32" })).toBe(exe);
+  });
+
+  it("finds the real package binary under the pnpm global store on Windows", () => {
+    const localAppData = join("/users", "dev", "AppData", "Local");
+    const pnpmHome = join(localAppData, "pnpm");
+    const binDir = join(pnpmHome, "bin");
+    const globalDir = join(pnpmHome, "global");
+    const wanted = join(globalDir, "v11", "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe");
+    const shim = join(binDir, "claude");
+    const found = resolveClaudeCodePath(
+      { PATH: binDir, LOCALAPPDATA: localAppData },
+      (candidate) => candidate === globalDir || candidate === wanted || candidate === shim,
+      { platform: "win32", readdir: (directory) => (directory === globalDir ? ["v11"] : []) },
     );
+    expect(found).toBe(wanted);
+  });
+
+  it("finds a pnpm global package on POSIX layouts", () => {
+    const home = join("/home", "dev");
+    const pnpmHome = join(home, ".local", "share", "pnpm");
+    const globalDir = join(pnpmHome, "global");
+    const wanted = join(globalDir, "5", "node_modules", "@anthropic-ai", "claude-code", "cli.js");
+    const found = resolveClaudeCodePath(
+      { PATH: join(pnpmHome, "bin"), HOME: home },
+      (candidate) => candidate === globalDir || candidate === wanted,
+      { platform: "linux", readdir: (directory) => (directory === globalDir ? ["5"] : []) },
+    );
+    expect(found).toBe(wanted);
   });
 
   it("returns undefined when nothing is installed (the SDK then tries its bundled binary)", () => {
