@@ -30,7 +30,13 @@ describe("roots/list serving", () => {
           writes.push(message);
           const request = JSON.parse(message) as { id?: number; method?: string };
           if (request.method === "initialize" && request.id !== undefined) {
-            queue.push(JSON.stringify({ jsonrpc: "2.0", id: request.id, result: {} }));
+            queue.push(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: request.id,
+                result: { protocolVersion: "2024-11-05", capabilities: {}, serverInfo: { name: "fake", version: "0" } },
+              }),
+            );
           } else if (request.method === "tools/list" && request.id !== undefined) {
             queue.push(JSON.stringify({ jsonrpc: "2.0", id: request.id, result: { tools: [] } }));
           }

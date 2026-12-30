@@ -78,10 +78,25 @@ overrides by name at execution, or bind an injected port such as `SessionQueryPo
 - Remote stdio servers come from the `MCP_SERVERS` env var (which seeds the managed
   `data/mcp_servers.json` list), a JSON array of
   `{command, args?, env?, timeoutMs?, tools?, name?, enabled?}` where per-server `timeoutMs`
-  defaults to 30 000 ms. Tools are namespaced `mcp__<server>__<tool>` and sanitized to the
-  provider tool-name grammar; a name longer than 64 characters — or one that sanitizing
-  collapses onto an already-registered name — is skipped, never truncated. Attachment is
-  best-effort on top-level runs: arena, thread, and matrix columns, plus Builder turns whose
-  composition sets `mcp_policy` to anything but `off`. Entries with `enabled: false` persist
-  but never attach, dead servers warn and are skipped, nested turns never inherit processes,
-  and `read_only` columns never mount remote tools.
+  defaults to 30 000 ms. `initialize` requests protocol version `2025-11-25` and accepts any
+  supported version (`2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`, `2024-10-07`); a
+  missing, non-string, or unsupported server version fails the handshake closed. `tools/list`
+  and `resources/list` follow `nextCursor` until it is absent, null, or empty, forward it as
+  `cursor`, and fail closed on a non-string cursor, a cursor repeated within one call, or more
+  than 100 pages; each page keeps the per-request timeout. Tools are namespaced
+  `mcp__<server>__<tool>` and sanitized to the provider tool-name grammar; a name longer than
+  64 characters — or one that sanitizing collapses onto an already-registered name — is
+  skipped, never truncated. Boolean tool annotations are parsed; only `readOnlyHint === true`
+  sets `mutatesWorkspace` to false, while a missing annotation or any other hint keeps it
+  true, so RAG invalidation stays conservative. Annotations never gate authorization or
+  approval, and the `tools` allowlist still gates server tools.
+- Each attached server also gets read-only `mcp__<server>__list_resources` and
+  `mcp__<server>__read_resource` tools with `mutatesWorkspace: false`; a resource bridge name
+  that collides with a bridged server tool is skipped so the server tool stays reachable.
+  Listings collapse untrusted metadata onto one row per resource, `resources/read` reports
+  binary or unknown content as omission notes, and resource output is bounded to 16 KiB
+  (`MAX_MCP_TEXT_CHARS`) with head and tail pruning.
+- Attachment is best-effort on top-level runs: arena, thread, and matrix columns, plus Builder
+  turns whose composition sets `mcp_policy` to anything but `off`. Entries with `enabled: false`
+  persist but never attach, dead servers warn and are skipped, nested turns never inherit
+  processes, and `read_only` columns never mount remote tools.

@@ -3,9 +3,9 @@
  * @description Minimal MCP JSON-RPC 2.0 client over the stdio transport.
  *
  * Responsibilities:
- * - Handshake (initialize + notifications/initialized)
- * - tools/list and tools/call with request ids, timeouts, and fail-closed errors
- * - Serialize concurrent calls over one duplex process
+ * - Handshake with protocol-version negotiation (initialize + notifications/initialized)
+ * - Paginated tools/list and resources/list plus tools/call and resources/read
+ * - Serialize concurrent calls over one duplex process with timeouts and fail-closed errors
  *
  * Protocol subset, honestly bounded: stdio framing, initialize, tools/list,
  * tools/call, resources/list, resources/read, roots serving, and error
@@ -25,12 +25,22 @@ export class McpError extends Error {
   }
 }
 
+/** Server-advertised tool behavior hints; untrusted advisory metadata, never authorization input. */
+export interface McpToolAnnotations {
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+}
+
 /** Remote tool description from tools/list. */
 export interface McpRemoteTool {
   name: string;
   description: string;
   /** JSON Schema for arguments (opaque to the client, bridged to the model). */
   inputSchema: Record<string, unknown>;
+  /** Parsed boolean hints; absent when the server advertised none. */
+  annotations?: McpToolAnnotations;
 }
 
 /** Converts a workspace path into a file:// URI for roots advertisement. */
@@ -69,6 +79,29 @@ const MAX_REPORTED_DROPS = 3;
 /** Default per-request timeout in ms. */
 export const MCP_DEFAULT_TIMEOUT_MS = 30_000;
 
+/**
+ * Newest MCP protocol revision this client requests during initialize and the
+ * first entry of the supported set. Mirrors the protocol revisions supported by
+ * @modelcontextprotocol/sdk 1.32, kept local so the client stays dependency-free.
+ */
+export const MCP_LATEST_PROTOCOL_VERSION = "2025-11-25";
+
+/**
+ * Protocol revisions accepted from a server's initialize result. A server that
+ * cannot speak the requested revision may answer with an older supported one
+ * (downgrade); anything outside this set fails the handshake closed.
+ */
+export const MCP_SUPPORTED_PROTOCOL_VERSIONS: readonly string[] = [
+  MCP_LATEST_PROTOCOL_VERSION,
+  "2025-06-18",
+  "2025-03-26",
+  "2024-11-05",
+  "2024-10-07",
+];
+
+/** Page cap for one paginated list call: distinct server cursors cannot spin forever. */
+export const MCP_MAX_LIST_PAGES = 100;
+
 interface PendingCall {
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
@@ -77,6 +110,23 @@ interface PendingCall {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+const TOOL_ANNOTATION_KEYS = ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"] as const;
+
+/** Parses boolean-only tool annotation hints; non-boolean values are ignored. */
+function parseToolAnnotations(value: unknown): McpToolAnnotations | undefined {
+  if (!isRecord(value)) return undefined;
+  const annotations: McpToolAnnotations = {};
+  let present = false;
+  for (const key of TOOL_ANNOTATION_KEYS) {
+    const hint: unknown = value[key];
+    if (typeof hint === "boolean") {
+      annotations[key] = hint;
+      present = true;
+    }
+  }
+  return present ? annotations : undefined;
 }
 
 /** Extracts text from an MCP content array (text blocks joined, others noted). */
@@ -99,6 +149,8 @@ export class McpClient {
   private readonly pending = new Map<number, PendingCall>();
   private pump: Promise<void> | null = null;
   private closed = false;
+  /** Set once the server's initialize result passed protocol-version validation. */
+  private negotiatedProtocolVersion = "";
   /** Bodies that failed to parse (protocol mismatch); reported a bounded number of times. */
   private droppedBodies = 0;
 
@@ -124,11 +176,21 @@ export class McpClient {
     }
     const client = new McpClient(child, timeoutMs, options.roots ?? []);
     try {
-      await client.request("initialize", {
-        protocolVersion: "2024-11-05",
+      const result = await client.request<unknown>("initialize", {
+        protocolVersion: MCP_LATEST_PROTOCOL_VERSION,
         capabilities: { tools: {}, ...(client.roots.length > 0 ? { roots: { listChanged: false } } : {}) },
         clientInfo: { name: "agent-prism", version: "0.1.0" },
       });
+      const version: unknown = isRecord(result) ? result.protocolVersion : undefined;
+      if (typeof version !== "string") {
+        throw new McpError("initialize returned no protocolVersion");
+      }
+      if (!MCP_SUPPORTED_PROTOCOL_VERSIONS.includes(version)) {
+        throw new McpError(
+          `initialize returned unsupported protocol version "${version.slice(0, 64)}" (supported: ${MCP_SUPPORTED_PROTOCOL_VERSIONS.join(", ")})`,
+        );
+      }
+      client.negotiatedProtocolVersion = version;
       client.notify("notifications/initialized", {});
       return client;
     } catch (error) {
@@ -137,18 +199,23 @@ export class McpClient {
     }
   }
 
+  /** Protocol version the server selected during initialize (a supported downgrade included). */
+  get protocolVersion(): string {
+    return this.negotiatedProtocolVersion;
+  }
+
   /** Lists remote tools (allowlist applied by the caller, not here). */
   async listTools(): Promise<McpRemoteTool[]> {
-    const result = await this.request<Record<string, unknown>>("tools/list", {});
-    const tools = result.tools;
-    if (!Array.isArray(tools)) throw new McpError("tools/list returned no tools array");
+    const tools = await this.requestListItems("tools/list", "tools");
     const out: McpRemoteTool[] = [];
     for (const tool of tools) {
       if (!isRecord(tool) || typeof tool.name !== "string") continue;
+      const annotations = parseToolAnnotations(tool.annotations);
       out.push({
         name: tool.name,
         description: typeof tool.description === "string" ? tool.description : "",
         inputSchema: isRecord(tool.inputSchema) ? tool.inputSchema : { type: "object" },
+        ...(annotations === undefined ? {} : { annotations }),
       });
     }
     return out;
@@ -165,8 +232,7 @@ export class McpClient {
 
   /** Lists remote MCP resources advertised by the server. */
   async listResources(): Promise<McpResource[]> {
-    const response = await this.request<{ resources?: unknown[] }>("resources/list", {});
-    const resources = Array.isArray(response.resources) ? response.resources : [];
+    const resources = await this.requestListItems("resources/list", "resources");
     const out: McpResource[] = [];
     for (const r of resources) {
       if (!isRecord(r) || typeof r.uri !== "string" || typeof r.name !== "string") continue;
@@ -182,12 +248,22 @@ export class McpClient {
 
   /** Reads a remote MCP resource by URI and returns text content. */
   async readResource(uri: string): Promise<string> {
-    const result = await this.request<{ contents?: unknown[] }>("resources/read", { uri });
-    const contents = Array.isArray(result.contents) ? result.contents : [];
+    const result = await this.request<unknown>("resources/read", { uri });
+    if (!isRecord(result) || !Array.isArray(result.contents)) {
+      throw new McpError("resources/read returned no contents array");
+    }
     const texts: string[] = [];
-    for (const item of contents) {
-      if (isRecord(item) && typeof item.text === "string") {
+    for (const item of result.contents) {
+      if (!isRecord(item)) continue;
+      const mime = typeof item.mimeType === "string" ? item.mimeType : undefined;
+      if (typeof item.text === "string") {
         texts.push(item.text);
+      } else if (typeof item.blob === "string") {
+        texts.push(
+          `[binary resource content omitted${mime === undefined ? "" : ` (${mime})`}, ${item.blob.length} base64 chars]`,
+        );
+      } else {
+        texts.push(`[resource content omitted${mime === undefined ? "" : ` (${mime})`}]`);
       }
     }
     return texts.length > 0 ? texts.join("\n") : "(empty resource content)";
@@ -245,6 +321,49 @@ export class McpClient {
         reject(new McpError(`request ${method} failed to write: ${(error as Error)?.message ?? String(error)}`));
       }
     });
+  }
+
+  /**
+   * Fetches every page of a cursor-paginated list method and concatenates `key`.
+   * Stops on an absent, null, or empty nextCursor; fails closed on a malformed
+   * page, a non-string nextCursor, a cursor repeated within the call, or when
+   * the page cap is exceeded. Each page request keeps the normal timeout and
+   * pending-call rejection path.
+   */
+  private async requestListItems(
+    method: "tools/list" | "resources/list",
+    key: "tools" | "resources",
+  ): Promise<unknown[]> {
+    const items: unknown[] = [];
+    const seenCursors = new Set<string>();
+    let cursor: string | undefined;
+    for (let page = 1; ; page += 1) {
+      if (page > MCP_MAX_LIST_PAGES) {
+        throw new McpError(`${method} exceeded the ${MCP_MAX_LIST_PAGES}-page limit`);
+      }
+      const result = await this.request<unknown>(method, cursor === undefined ? {} : { cursor });
+      if (!isRecord(result)) {
+        throw new McpError(`${method} returned no ${key} array`);
+      }
+      const batch = result[key];
+      if (!Array.isArray(batch)) {
+        throw new McpError(`${method} returned no ${key} array`);
+      }
+      // Element loop, not spread: a hostile peer can make `batch` large enough
+      // that spreading it as call arguments overflows the stack.
+      for (const item of batch) items.push(item);
+      const next = result.nextCursor;
+      if (next === undefined || next === null || next === "") break;
+      if (typeof next !== "string") {
+        throw new McpError(`${method} returned a non-string nextCursor`);
+      }
+      if (seenCursors.has(next)) {
+        throw new McpError(`${method} repeated cursor "${next.slice(0, 64)}"`);
+      }
+      seenCursors.add(next);
+      cursor = next;
+    }
+    return items;
   }
 
   /** Answers one server-initiated request (roots served, rest rejected). */
