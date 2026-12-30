@@ -18,7 +18,7 @@ import { join } from "node:path";
 import { createBuiltinToolRegistry } from "@agentprism/tool-builtins";
 import type { ArenaEvent, LlmAdapter, LlmCallOptions, LlmMessage, LlmStreamPart, PipelineConfig } from "@agentprism/contracts";
 import { PipelineConfigSchema } from "@agentprism/contracts";
-import type { AgentExecutionContext } from "@agentprism/harness";
+import { createContextAnalytics, type AgentExecutionContext } from "@agentprism/harness";
 import { WorkspaceRegistry } from "@agentprism/runtime";
 import { TokenTracker } from "@agentprism/telemetry";
 import { OpenAIAgentsDriver } from "../src/openai-agents-driver.js";
@@ -122,6 +122,36 @@ describe("OpenAIAgentsDriver", () => {
       expect(llm.calls[0]?.[0]?.content).toContain("Available tools:");
       const firstUser = llm.calls[0]?.findLast((message) => message.role === "user");
       expect(firstUser?.content).toContain("What is 2+2?");
+    } finally {
+      context.cleanup();
+    }
+  });
+
+  it("applies the column context strategy and analytics on model calls", { timeout: 60_000 }, async () => {
+    const driver = new OpenAIAgentsDriver();
+    const llm = new ScriptedLlm([{ text: "The answer is 4." }]);
+    const analytics = createContextAnalytics();
+    const context = executionContext(llm, {
+      config: PipelineConfigSchema.parse({ label: "col", harness: "bare", context: "sliding" }),
+      history: [
+        { role: "user", content: "older question one" },
+        { role: "assistant", content: "older answer one" },
+        { role: "user", content: "older question two" },
+        { role: "assistant", content: "older answer two" },
+      ],
+      contextAnalytics: analytics,
+      contextTuning: { windowSize: 2 },
+    });
+    try {
+      const events = await collect(driver.run(context));
+      expect(events.some((event) => event.type === "error")).toBe(false);
+      const firstCall = llm.calls[0] ?? [];
+      expect(firstCall.some((message) => message.content.includes("older question one"))).toBe(false);
+      expect(firstCall.some((message) => message.content.includes("What is 2+2?"))).toBe(true);
+      expect(analytics.usage.size).toBe(1);
+      expect(
+        analytics.effectiveness.effectiveness().find((row) => row.strategy === "sliding")?.applications,
+      ).toBe(1);
     } finally {
       context.cleanup();
     }

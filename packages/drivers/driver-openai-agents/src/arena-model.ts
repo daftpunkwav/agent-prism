@@ -6,6 +6,7 @@
  * - Serve getResponse / getStreamedResponse from the injected LlmAdapter
  * - Emit the SDK's protocol stream events (response_started → deltas → response_done)
  * - Project tool schemas and usage into the SDK's shapes
+ * - Run the shared context pipeline before every model call when the column supplies it
  *
  * The Agents SDK owns the run loop, handoffs, guardrails and tool dispatch; only
  * the model transport is adapted, exactly like the AutoGen/CrewAI bridges. Routing
@@ -15,7 +16,7 @@
  */
 
 import type { LlmAdapter, LlmInvokeResult, LlmMessage, LlmToolCall, ToolDefinition } from "@agentprism/contracts";
-import { extractLlmUsage } from "@agentprism/harness";
+import { applyContextPipeline, extractLlmUsage, type ContextPipelineOptions } from "@agentprism/harness";
 import type { AgentOutputItem, Model, ModelRequest, ModelResponse, StreamEvent } from "@openai/agents";
 import { Usage } from "@openai/agents";
 import { toLlmMessages } from "./input-bridge.js";
@@ -32,6 +33,12 @@ export interface ArenaModelHooks {
   onReasoning?: (text: string) => void;
   /** Vendor usage payload of the current call, for the run's token ledger. */
   onUsage?: (usage: Record<string, unknown> | undefined) => void;
+}
+
+/** Per-column shared context-pipeline wiring (strategy plus retriever/analytics/tuning). */
+export interface ArenaModelContextPolicy {
+  strategy: string;
+  options: ContextPipelineOptions;
 }
 
 function readNumber(value: unknown): number {
@@ -155,6 +162,7 @@ export class ArenaModel implements Model {
     private readonly llm: LlmAdapter,
     private readonly resolveTool: (name: string) => ToolDefinition | undefined = () => undefined,
     private readonly hooks: ArenaModelHooks = {},
+    private readonly contextPolicy?: ArenaModelContextPolicy,
   ) {}
 
   /** Synthetic response id; the Arena's models are stateless, so nothing references it back. */
@@ -163,12 +171,20 @@ export class ArenaModel implements Model {
     return `arena-${this.sequence}`;
   }
 
+  /** Messages for one model call, run through the shared context pipeline when wired. */
+  private modelMessages(request: ModelRequest): LlmMessage[] {
+    const messages = requestMessages(request);
+    return this.contextPolicy === undefined
+      ? messages
+      : applyContextPipeline(messages, this.contextPolicy.strategy, this.contextPolicy.options);
+  }
+
   async getResponse(request: ModelRequest): Promise<ModelResponse> {
     const tools = toolDefinitions(request, this.resolveTool);
     this.hooks.onRequestStart?.();
     let result: LlmInvokeResult;
     try {
-      result = await this.llm.invoke(requestMessages(request), {
+      result = await this.llm.invoke(this.modelMessages(request), {
         ...(tools.length > 0 ? { tools } : {}),
         ...(request.signal !== undefined ? { signal: request.signal } : {}),
       });
@@ -195,7 +211,7 @@ export class ArenaModel implements Model {
     const calls: LlmToolCall[] = [];
     this.hooks.onRequestStart?.();
     try {
-      for await (const part of this.llm.stream(requestMessages(request), {
+      for await (const part of this.llm.stream(this.modelMessages(request), {
         ...(tools.length > 0 ? { tools } : {}),
         ...(request.signal !== undefined ? { signal: request.signal } : {}),
       })) {

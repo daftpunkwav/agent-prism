@@ -1,7 +1,7 @@
 # `@agentprism/driver-openai-agents`
 
-OpenAI Agents SDK driver: the SDK's own run loop (guardrails, handoffs, sessions
-and tool dispatch) over the Arena model and tool ports.
+OpenAI Agents SDK driver: the SDK's own run loop and tool dispatch over the Arena
+model and tool ports.
 
 - `frameworkId: openai_agents`, banner `[OpenAI Agents SDK]`.
 - `ArenaModel` implements the SDK's public `Model` interface over the
@@ -11,9 +11,10 @@ and tool dispatch) over the Arena model and tool ports.
   with the same drift guard and result reminder the LangChain column uses.
 - Model settings (temperature, max tokens, thinking) come from the configured
   column model; SDK-side `modelSettings` are not re-applied.
-- The SDK owns its run loop: the shared context pipeline (`applyContextPipeline`)
-  is not called, so the column's `context` strategy and strategy-effectiveness
-  rows do not apply.
+- Every model call runs the shared context pipeline (`applyContextPipeline`) with the
+  column's context strategy, snippet retrieval, analytics, tuning and active custom
+  dimensions, so the `context` dimension and strategy-effectiveness rows apply like the
+  other in-process columns.
 
 ## Dependencies
 
