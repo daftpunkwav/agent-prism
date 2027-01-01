@@ -66,9 +66,9 @@
     "@agentprism/tool-builtins": "workspace:*",
     "@agentprism/tool-mcp": "workspace:*",
     "@agentprism/tool-replay": "workspace:*",
-    "@hono/node-server": "^2.1.13",
-    "@langchain/core": "^1.5.6",
-    "hono": "^5.0.1"
+    "@hono/node-server": "^2.2.0",
+    "@langchain/core": "^1.5.7",
+    "hono": "^5.0.6"
   },
   "devDependencies": {
     "@agentprism/session": "workspace:*",
